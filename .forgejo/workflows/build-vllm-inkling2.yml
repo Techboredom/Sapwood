@@ -32,6 +32,22 @@ on:
         required: false
         default: "vllm/vllm-openai:nightly"
   workflow_call:
+    inputs:
+      build_version:
+        description: "Release version tag (without leading v)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Set 'true' to skip :latest and :<major>.<minor> tags"
+        required: false
+        type: string
+        default: "false"
+      vllm_image:
+        description: "Base vLLM image (defaults to vllm/vllm-openai:nightly)"
+        required: false
+        type: string
+        default: "vllm/vllm-openai:nightly"
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443
@@ -54,7 +70,9 @@ jobs:
         shell: bash
         env:
           MANUAL_VERSION: ${{ inputs.build_version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_VLLM_IMAGE: ${{ inputs.vllm_image }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -64,14 +82,29 @@ jobs:
 
           TAGS=()
           if [[ -n "${MANUAL_VERSION:-}" ]]; then
-            BUILD_VERSION="$MANUAL_VERSION"
+            BUILD_VERSION="${MANUAL_VERSION#v}"
             TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            if [[ "$EVENT_NAME" == "workflow_call" ]]; then
+              IS_PRERELEASE="false"
+              if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$BUILD_VERSION" == *-* ]]; then
+                IS_PRERELEASE="true"
+              fi
+              if [[ "$IS_PRERELEASE" == "false" ]]; then
+                if [[ "$BUILD_VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                  TAGS+=("${IMAGE_NAME}:${BASH_REMATCH[1]}")
+                fi
+                TAGS+=("${IMAGE_NAME}:latest")
+              fi
+            fi
           elif [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
             RAW_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
             BUILD_VERSION="${RAW_TAG#v}"
             TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
-            # Also update :latest for non-prerelease tags (no hyphen suffix)
-            if [[ "$BUILD_VERSION" != *-* ]]; then
+            # Also update :<major>.<minor> and :latest for non-prerelease tags
+            if [[ "${INPUT_PRERELEASE:-false}" != "true" && "$BUILD_VERSION" != *-* ]]; then
+              if [[ "$BUILD_VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                TAGS+=("${IMAGE_NAME}:${BASH_REMATCH[1]}")
+              fi
               TAGS+=("${IMAGE_NAME}:latest")
             fi
           else

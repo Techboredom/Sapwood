@@ -1,16 +1,208 @@
-name: Release Tagged Containers
+name: Release
 
 on:
   push:
     tags:
       - "v*"
       - "[0-9]*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/publish (defaults to v<pyproject.toml version>)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark Forgejo Release as prerelease (auto-detected if tag contains '-')"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: docker
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release tag, version, and prerelease flag
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          PYPROJECT_VERSION="$(python3 -c 'import pathlib, re; m = re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("pyproject.toml").read_text(encoding="utf-8"), re.M); assert m, "version not found"; print(m.group(1))')"
+
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+          else
+            RAW_TAG="v${PYPROJECT_VERSION}"
+          fi
+
+          VERSION="${RAW_TAG#v}"
+          if [[ "$VERSION" != "$PYPROJECT_VERSION" ]]; then
+            echo "::warning::Release tag version ($VERSION) differs from pyproject.toml version ($PYPROJECT_VERSION)"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${RAW_TAG} version=${VERSION} prerelease=${IS_PRERELEASE}"
+
   sapwood-server:
+    needs: meta
     uses: ./.forgejo/workflows/build-container.yml
+    with:
+      build_version: ${{ needs.meta.outputs.version }}
+      prerelease: ${{ needs.meta.outputs.prerelease }}
     secrets: inherit
 
   vllm-inkling2:
+    needs: meta
     uses: ./.forgejo/workflows/build-vllm-inkling2.yml
+    with:
+      build_version: ${{ needs.meta.outputs.version }}
+      prerelease: ${{ needs.meta.outputs.prerelease }}
     secrets: inherit
+
+  forgejo-release:
+    name: Publish Forgejo Release & Python artifacts
+    needs: [meta, sapwood-server, vllm-inkling2]
+    runs-on: docker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Python wheel, sdist, and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip build
+          python -m build
+          (
+            cd dist
+            sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Create or update Forgejo Release and upload assets
+        shell: bash
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          IS_PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          API="${GITHUB_API_URL:-${GITHUB_SERVER_URL}/api/v1}/repos/${GITHUB_REPOSITORY}"
+          WHEEL_FILE="$(basename dist/*.whl)"
+
+          TAG_ENC="$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["RELEASE_TAG"], safe=""))')"
+
+          # Look up existing release for idempotent reruns
+          EXISTING_JSON="$(curl -sS -H "Authorization: token ${FORGEJO_TOKEN}" "${API}/releases/tags/${TAG_ENC}" || true)"
+          RELEASE_ID="$(python3 -c '
+          import json, sys
+          try:
+              d = json.loads(sys.stdin.read())
+              print(d["id"] if isinstance(d, dict) and isinstance(d.get("id"), int) else "")
+          except Exception:
+              print("")
+          ' <<< "$EXISTING_JSON")"
+
+          if [[ -z "$RELEASE_ID" ]]; then
+            PAYLOAD="$(WHEEL_FILE="$WHEEL_FILE" python3 - <<'PY'
+          import json, os
+
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["RELEASE_VERSION"]
+          pre = os.environ["IS_PRERELEASE"] == "true"
+          sha = os.environ["TARGET_SHA"]
+          wheel = os.environ["WHEEL_FILE"]
+          server_url = os.environ.get("GITHUB_SERVER_URL", "").rstrip("/")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          body = f"""### Container Images (Internal Registry)
+
+          - `ctr.int.techboredom.com:8443/sapwood/sapwood-server:{ver}` (contains `sapwood-kv-server` and `sapwood-proxy`)
+          - `ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2:{ver}`
+
+          ### Python Package
+
+          ```bash
+          pip install --no-deps "{server_url}/{repo}/releases/download/{tag}/{wheel}"
+          ```
+
+          Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+          """
+
+          print(json.dumps({
+              "tag_name": tag,
+              "target_commitish": sha,
+              "name": tag,
+              "body": body,
+              "draft": False,
+              "prerelease": pre,
+          }))
+          PY
+          )"
+            CREATE_RESP="$(curl -sSf -X POST \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD" \
+              "${API}/releases")"
+            RELEASE_ID="$(python3 -c 'import json, sys; print(json.loads(sys.stdin.read())["id"])' <<< "$CREATE_RESP")"
+            echo "Created Forgejo release id=${RELEASE_ID} for tag=${RELEASE_TAG}"
+          else
+            echo "Updating existing Forgejo release id=${RELEASE_ID} for tag=${RELEASE_TAG}"
+          fi
+
+          # List existing assets so we can replace duplicates cleanly on rerun
+          ASSETS_JSON="$(curl -sSf -H "Authorization: token ${FORGEJO_TOKEN}" "${API}/releases/${RELEASE_ID}/assets")"
+
+          for file in dist/*; do
+            [[ -f "$file" ]] || continue
+            fname="$(basename "$file")"
+            fname_enc="$(FNAME="$fname" python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["FNAME"], safe=""))')"
+
+            old_id="$(FNAME="$fname" python3 -c '
+          import json, os, sys
+          target = os.environ["FNAME"]
+          for a in json.loads(sys.stdin.read()) or []:
+              if a.get("name") == target:
+                  print(a["id"])
+                  break
+          ' <<< "$ASSETS_JSON")"
+            if [[ -n "$old_id" ]]; then
+              curl -sSf -X DELETE \
+                -H "Authorization: token ${FORGEJO_TOKEN}" \
+                "${API}/releases/${RELEASE_ID}/assets/${old_id}" >/dev/null
+            fi
+
+            curl -sSf -X POST \
+              -H "Authorization: token ${FORGEJO_TOKEN}" \
+              -F "attachment=@${file}" \
+              "${API}/releases/${RELEASE_ID}/assets?name=${fname_enc}" >/dev/null
+            echo "Uploaded asset: ${fname}"
+          done
