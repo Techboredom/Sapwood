@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+#
+# Generic, model-agnostic vLLM + SapwoodKVConnector container image.
+#
+# Installs sapwood-kv (100% Python stdlib, --no-deps) into any vllm/vllm-openai
+# base image without hardcoding a model or model-specific parser flags.
+#
+# Build (override VLLM_IMAGE with any vllm/vllm-openai tag you need):
+#   docker build -f Dockerfile.vllm \
+#     --build-arg VLLM_IMAGE=vllm/vllm-openai:latest \
+#     -t sapwood-vllm:latest .
+#
+# Run (pass any HuggingFace/local model + standard vllm serve flags, OR set
+# MODEL_ID and VLLM_ARGS env vars):
+#   docker run --gpus all -p 8000:8000 \
+#     -e SAPWOOD_SERVER_HOST=sapwood-kv \
+#     -e SAPWOOD_SERVER_PORT=7676 \
+#     sapwood-vllm:latest \
+#     meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 2
+
+ARG VLLM_IMAGE=vllm/vllm-openai:latest
+FROM ${VLLM_IMAGE}
+
+LABEL org.opencontainers.image.title="sapwood-vllm" \
+      org.opencontainers.image.description="Generic vLLM image with SapwoodKVConnector pre-installed" \
+      org.opencontainers.image.licenses="MIT"
+
+# Install sapwood into vLLM's active Python (100% stdlib; --no-deps keeps
+# vLLM/PyTorch/CUDA untouched). Handles both uv-based (modern vllm-openai)
+# and pip-based images, inside or outside a virtualenv.
+WORKDIR /opt/sapwood
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN if command -v uv >/dev/null 2>&1; then \
+        if python3 -c "import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)"; then \
+            uv pip install --python "$(command -v python3)" --no-cache --no-deps . ; \
+        else \
+            uv pip install --system --python "$(command -v python3)" --no-cache --no-deps . ; \
+        fi ; \
+    else \
+        python3 -m pip install --no-cache-dir --no-deps . ; \
+    fi \
+    && python3 -c "import importlib.util, sapwood, sapwood.vllm_adapter; assert importlib.util.find_spec('vllm') is not None, 'vllm not found in active python3'; print('sapwood', sapwood.__version__, 'installed alongside vllm')"
+
+COPY docker/vllm-entrypoint.sh /usr/local/bin/sapwood-vllm-entrypoint.sh
+RUN chmod +x /usr/local/bin/sapwood-vllm-entrypoint.sh
+
+ENV VLLM_HOST=0.0.0.0 \
+    VLLM_PORT=8000 \
+    DEBUG_SHELL=0 \
+    # Sapwood KV cache server connection
+    SAPWOOD_SERVER_HOST=sapwood-kv \
+    SAPWOOD_SERVER_PORT=7676 \
+    SAPWOOD_TIMEOUT=60.0 \
+    SAPWOOD_TLS=false \
+    SAPWOOD_TLS_INSECURE_SKIP_VERIFY=false
+
+WORKDIR /workspace
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/sapwood-vllm-entrypoint.sh"]

@@ -60,7 +60,7 @@ from .valkey_backend import make_backend as make_valkey_backend, ValkeyBlockStor
 from .valkey_client import ValkeyClient, ValkeyError
 from . import vllm_adapter
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "BlockStore",

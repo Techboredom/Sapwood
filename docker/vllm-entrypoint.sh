@@ -6,15 +6,14 @@ if [[ "${DEBUG_SHELL:-0}" == "1" || "${DEBUG_SHELL:-0}" == "true" ]]; then
   exec sleep infinity
 fi
 
-MODEL_ID="${MODEL_ID:-thinkingmachines/Inkling-2-Mini}"
-VLLM_HOST="${VLLM_HOST:-0.0.0.0}"
-VLLM_PORT="${VLLM_PORT:-8000}"
-
-# Build the final `vllm serve ...` argv cleanly in Python so quoted flags
-# inside VLLM_ARGS (e.g. --speculative-config '{...}') split safely and
-# --kv-transfer-config is injected automatically unless already provided.
-# Note: SAPWOOD_AUTH_TOKEN / SAPWOOD_AUTH_TOKEN_FILE stay in the environment
-# and are read directly by sapwood.vllm_adapter (never leaked into argv).
+# Build the final `vllm serve ...` argv cleanly in Python so:
+# - Users can override the launch command directly (e.g. `<model> --tp 2`,
+#   `serve <model> ...`, or `vllm serve <model> ...`) OR configure MODEL_ID +
+#   VLLM_ARGS environment variables.
+# - Quoted flags inside VLLM_ARGS (e.g. --speculative-config '{...}') split
+#   safely and --kv-transfer-config is injected automatically unless provided.
+# - SAPWOOD_AUTH_TOKEN / SAPWOOD_AUTH_TOKEN_FILE stay in the environment and
+#   are read directly by sapwood.vllm_adapter (never leaked into argv).
 exec python3 - "$@" <<'PY'
 import json
 import os
@@ -29,17 +28,43 @@ def env_bool(name: str, default: bool = False) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-model_id = os.environ.get("MODEL_ID", "thinkingmachines/Inkling-2-Mini")
+cli_args = list(sys.argv[1:])
+model_id = os.environ.get("MODEL_ID", "").strip()
+
+# Accept standard vLLM launch forms when passed via Docker CMD / K8s args:
+#   1) vllm serve <model> [flags...]
+#   2) serve <model> [flags...]
+#   3) <model> [flags...]
+if len(cli_args) >= 2 and cli_args[0] == "vllm" and cli_args[1] == "serve":
+    cli_args = cli_args[2:]
+    if cli_args and not cli_args[0].startswith("-"):
+        model_id = cli_args.pop(0)
+elif len(cli_args) >= 1 and cli_args[0] == "serve":
+    cli_args = cli_args[1:]
+    if cli_args and not cli_args[0].startswith("-"):
+        model_id = cli_args.pop(0)
+elif cli_args and not cli_args[0].startswith("-"):
+    model_id = cli_args.pop(0)
+
+if not model_id:
+    sys.stderr.write(
+        "ERROR: No model specified. Pass a model as the first argument "
+        "(e.g. 'meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 2') "
+        "or set the MODEL_ID environment variable.\n"
+    )
+    raise SystemExit(2)
+
 host = os.environ.get("VLLM_HOST", "0.0.0.0")
 port = os.environ.get("VLLM_PORT", "8000")
 
 user_args = shlex.split(os.environ.get("VLLM_ARGS", ""))
-cli_args = sys.argv[1:]
 combined = user_args + cli_args
+
 
 def has_flag(args: list[str], flag: str) -> bool:
     prefix = f"{flag}="
     return any(a == flag or a.startswith(prefix) for a in args)
+
 
 cmd = ["vllm", "serve", model_id]
 if not has_flag(combined, "--host"):

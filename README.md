@@ -243,9 +243,20 @@ environment that runs `vllm` using `--no-deps`:
 # Existing venv / host
 pip install --no-deps sapwood-kv  # or the .whl URL from GitHub Releases
 
-# Or build a 3-line derived image on top of ANY vllm/vllm-openai tag:
-#   FROM vllm/vllm-openai:latest
-#   RUN uv pip install --system --no-deps <path-or-url-to-sapwood_kv.whl>
+# Or build the generic, model-free vLLM container included in this repo on top
+# of ANY vllm/vllm-openai base tag:
+docker build -f Dockerfile.vllm \
+  --build-arg VLLM_IMAGE=vllm/vllm-openai:latest \
+  -t sapwood-vllm:latest .
+
+# Run with any model + standard vllm serve flags (auto-injects --kv-transfer-config):
+docker run --gpus all -p 8000:8000 \
+  -e SAPWOOD_SERVER_HOST=sapwood-kv \
+  -e SAPWOOD_SERVER_PORT=7676 \
+  -e SAPWOOD_AUTH_TOKEN_FILE=/etc/sapwood/token \
+  -v /etc/sapwood:/etc/sapwood:ro \
+  sapwood-vllm:latest \
+  meta-llama/Llama-3.1-8B-Instruct --tensor-parallel-size 2
 ```
 
 Then launch `vllm serve` for **any model** with `SapwoodKVConnector`:
@@ -628,7 +639,8 @@ sapwood/
 ├── .forgejo/
 │   └── workflows/
 │       └── build-container.yml # Forgejo CI: pytest + Buildx build/push to internal registry
-├── Dockerfile                # multi-stage, non-root container image for sapwood-kv-server
+├── Dockerfile                # multi-stage, non-root container image for sapwood-kv-server & sapwood-proxy
+├── Dockerfile.vllm           # generic model-free vLLM + SapwoodKVConnector sample Dockerfile
 ├── .dockerignore             # excludes venv, tests, git, caches from image context
 ├── pyproject.toml            # package metadata (src layout), console script
 ├── LICENSE                   # MIT
