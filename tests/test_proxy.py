@@ -21,6 +21,8 @@ from sapwood.proxy import (
     ProxyConfig,
     SapwoodProxyServer,
     extract_message_text,
+    middle_truncate_message,
+    middle_truncate_text,
     retrieve_dropped_units,
     split_pinned_and_units,
 )
@@ -690,3 +692,241 @@ def test_proxy_cli_healthcheck_and_sigterm():
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+# ---------------------------------------------------------------------------
+# Middle-truncation tests (proactive tool cap + emergency single-unit guard)
+# ---------------------------------------------------------------------------
+
+
+def test_middle_truncate_text_preserves_head_tail_and_newlines():
+    short = "hello world"
+    out, changed = middle_truncate_text(short, 100)
+    assert out == short
+    assert changed is False
+
+    lines = [f"LINE_{i:04d}: payload content here" for i in range(200)]
+    big = "\n".join(lines)
+    out, changed = middle_truncate_text(big, 600)
+    assert changed is True
+    assert len(out) <= 600
+    assert out.startswith("LINE_0000:")
+    assert out.endswith("LINE_0199: payload content here")
+    assert "Sapwood truncated" in out
+
+    # Compact & tiny cap edge cases
+    tiny, changed_tiny = middle_truncate_text("a" * 500, 100)
+    assert changed_tiny is True
+    assert len(tiny) <= 100
+    assert "...[truncated]..." in tiny
+
+    micro, changed_micro = middle_truncate_text("a" * 500, 20)
+    assert changed_micro is True
+    assert len(micro) == 20
+
+
+def test_middle_truncate_message_multimodal_and_non_mutating():
+    orig = {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "content": [
+            {"type": "text", "text": "START_HEADER\n" + ("middle line\n" * 300) + "END_FOOTER"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}},
+        ],
+    }
+    orig_snapshot = json.dumps(orig)
+    trunc, changed = middle_truncate_message(orig, 500)
+    assert changed is True
+    assert json.dumps(orig) == orig_snapshot  # caller dict never mutated
+    assert isinstance(trunc["content"], list)
+    assert trunc["content"][1]["type"] == "image_url"
+    assert len(trunc["content"][0]["text"]) <= 500
+    assert "START_HEADER" in trunc["content"][0]["text"]
+    assert "END_FOOTER" in trunc["content"][0]["text"]
+
+
+def test_proactive_tool_truncation_is_deterministic_across_turns():
+    cfg = ProxyConfig(
+        reserve_output_tokens=200,
+        safety_margin_tokens=50,
+        max_tool_output_ratio=0.35,  # base_input_budget=1750 -> cap ~612 tokens (~1958 chars)
+        rag_top_k=0,
+    )
+    mgr = ConversationWindowManager(cfg)
+
+    huge_tool = (
+        "TOOL_START_LINE\n"
+        + ("log entry alpha beta gamma delta\n" * 200)
+        + "TOOL_END_SUMMARY_OK"
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "Sys"},
+        {"role": "user", "content": "Run build"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": huge_tool},
+    ]
+
+    # Turn 1: fast path (total well under 65% after proactive cap), yet tool output truncated
+    res1 = mgr.apply(model="m", messages=messages, context_limit=2000, requested_max_tokens=100)
+    assert res1.window_applied is True
+    assert res1.dropped_units == 0
+    assert res1.truncated_messages == 1
+    tool_content_1 = res1.messages[-1]["content"]
+    assert "TOOL_START_LINE" in tool_content_1
+    assert "TOOL_END_SUMMARY_OK" in tool_content_1
+    assert "Sapwood truncated" in tool_content_1
+
+    # Turn 2: append reply + follow-up with DIFFERENT requested_max_tokens ->
+    # truncated tool message MUST remain byte-identical (100% KV prefix cache safe)
+    messages2 = messages + [
+        {"role": "assistant", "content": "Build passed."},
+        {"role": "user", "content": "Now run lint."},
+    ]
+    res2 = mgr.apply(model="m", messages=messages2, context_limit=2000, requested_max_tokens=400)
+    assert res2.window_applied is True
+    assert res2.truncated_messages == 1
+    assert res2.messages[3]["content"] == tool_content_1
+
+
+def test_emergency_single_unit_overflow_parallel_tools_and_giant_user():
+    cfg = ProxyConfig(
+        reserve_output_tokens=200,
+        safety_margin_tokens=50,
+        max_tool_output_ratio=0.35,
+        rag_top_k=0,
+    )
+    mgr = ConversationWindowManager(cfg)
+    # context_limit=1600 -> input_budget=1350; each tool cap ~472 tokens (~1510 chars)
+    # 5 parallel tool outputs each ~1400 chars (below individual cap!) sum to >2100 tokens > 1350!
+    parallel_unit: list[dict[str, Any]] = [
+        {"role": "system", "content": "Sys"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {"name": "cat", "arguments": "{}"}}
+                for i in range(5)
+            ],
+        },
+    ]
+    for i in range(5):
+        parallel_unit.append(
+            {
+                "role": "tool",
+                "tool_call_id": f"c{i}",
+                "content": f"FILE_{i}_HEAD\n" + (f"body_{i}_row\n" * 100) + f"FILE_{i}_TAIL",
+            }
+        )
+
+    res = mgr.apply(model="m", messages=parallel_unit, context_limit=1600)
+    assert res.window_applied is True
+    assert res.truncated_messages >= 1
+    assert res.input_tokens <= res.input_budget
+    for i in range(5):
+        txt = res.messages[2 + i]["content"]
+        assert f"FILE_{i}_HEAD" in txt
+        assert f"FILE_{i}_TAIL" in txt
+
+    # Giant single user paste on Turn 1 exceeding entire input_budget, verified with heavy tokenizer
+    def dense_tokenizer(msgs: list[dict[str, Any]]) -> int:
+        # 1 token per 2 chars (denser than 3.2 chars/tok heuristic)
+        return sum(max(4, len(str(m.get("content") or "")) // 2 + 6) for m in msgs)
+
+    giant_user = [
+        {"role": "system", "content": "Sys"},
+        {
+            "role": "user",
+            "content": "PASTE_BEGIN\n" + ("dense code line 1234567890\n" * 400) + "PASTE_END",
+        },
+    ]
+    res_user = mgr.apply(
+        model="m",
+        messages=giant_user,
+        context_limit=1600,
+        tokenize_fn=dense_tokenizer,
+    )
+    assert res_user.window_applied is True
+    assert res_user.dropped_units == 0
+    assert res_user.truncated_messages == 1
+    assert res_user.input_tokens <= res_user.input_budget
+    assert dense_tokenizer(res_user.messages) <= res_user.input_budget
+    assert "PASTE_BEGIN" in res_user.messages[-1]["content"]
+    assert "PASTE_END" in res_user.messages[-1]["content"]
+
+
+def test_bm25_still_searches_untruncated_middle_of_dropped_tool():
+    cfg = ProxyConfig(
+        reserve_output_tokens=200,
+        safety_margin_tokens=50,
+        target_fill_ratio=0.65,
+        min_recent_units=2,
+        max_tool_output_ratio=0.20,
+        rag_top_k=2,
+        rag_budget_ratio=0.20,
+    )
+    mgr = ConversationWindowManager(cfg)
+
+    # Put a unique keyword right in the MIDDLE of an oversized tool output
+    middle_tool = (
+        "HEAD_PART\n"
+        + ("padding text alpha beta\n" * 120)
+        + "CRITICAL_MIDDLE_SECRET_XENON_7741\n"
+        + ("padding text gamma delta\n" * 120)
+        + "TAIL_PART"
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "Sys"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "c0", "content": middle_tool},
+    ]
+    for i in range(1, 9):
+        messages.extend(_make_turn(i))
+    messages.append({"role": "user", "content": "What was CRITICAL_MIDDLE_SECRET_XENON_7741?"})
+
+    res = mgr.apply(model="m", messages=messages, context_limit=1800)
+    assert res.window_applied is True
+    assert res.dropped_units >= 1
+    assert res.retrieved_units >= 1
+    # BM25 matched the original untruncated unit #0 even though its middle would have been clipped
+    assert "Turn #1" in res.messages[-1]["content"]
+    assert "CRITICAL_MIDDLE_SECRET_XENON_7741" in res.messages[-1]["content"]
+
+
+def test_proxy_http_middle_truncates_oversized_single_tool_and_sets_header(proxy_stack):
+    upstream, proxy = proxy_stack
+
+    giant_tool = (
+        "LOG_HEADER_START\n"
+        + ("verbose compiler trace output line\n" * 400)
+        + "LOG_FOOTER_EXIT_0"
+    )
+    req = {
+        "model": "inkling-2-mini",
+        "messages": [
+            {"role": "system", "content": "Sys"},
+            {"role": "user", "content": "Check logs"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "logs", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": giant_tool},
+        ],
+    }
+    st, hdrs, _ = _http_req(proxy.port, "POST", "/v1/chat/completions", req)
+    assert st == 200
+    assert hdrs["x-sapwood-window-applied"] == "true"
+    assert int(hdrs["x-sapwood-messages-truncated"]) == 1
+    forwarded_tool = upstream.received_chats[-1]["messages"][-1]["content"]
+    assert "LOG_HEADER_START" in forwarded_tool
+    assert "LOG_FOOTER_EXIT_0" in forwarded_tool
+    assert "Sapwood truncated" in forwarded_tool
+    assert len(forwarded_tool) < len(giant_tool)

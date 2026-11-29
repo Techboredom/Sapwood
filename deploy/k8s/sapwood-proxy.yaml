@@ -60,6 +60,11 @@ spec:
               value: "4"
             - name: SAPWOOD_PROXY_RAG_BUDGET_RATIO
               value: "0.08"
+            # Deterministic middle-truncation for oversized tool outputs & single-unit overflow
+            - name: SAPWOOD_PROXY_MIDDLE_TRUNCATION
+              value: "true"
+            - name: SAPWOOD_PROXY_MAX_TOOL_OUTPUT_RATIO
+              value: "0.35"
             - name: SAPWOOD_PROXY_UPSTREAM_TIMEOUT
               value: "600.0"
             - name: SAPWOOD_PROXY_LOG_LEVEL

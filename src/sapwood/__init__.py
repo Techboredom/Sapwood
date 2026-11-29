@@ -39,6 +39,8 @@ from .proxy import (
     WindowResult,
     ConversationWindowManager,
     SapwoodProxyServer,
+    middle_truncate_text,
+    middle_truncate_message,
 )
 from .retrieval import (
     BlockSelectionPolicy,
@@ -82,6 +84,8 @@ __all__ = [
     "WindowResult",
     "ConversationWindowManager",
     "SapwoodProxyServer",
+    "middle_truncate_text",
+    "middle_truncate_message",
     "proxy",
     "BlockSelectionPolicy",
     "recency_scorer",

@@ -7,8 +7,8 @@ Client -> sapwood-proxy (MetalLB:8000) -> vllm-inkling2 (ClusterIP:8000) -> sapw
 ```
 
 1. **`sapwood-proxy`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`, `command: ["sapwood-proxy"]`)
-   - OpenAI-compatible hysteresis sliding-window + BM25 retrieval proxy sitting in front of `vllm-inkling2`.
-   - Auto-discovers `max_model_len` from upstream `/v1/models`, passes short conversations through unchanged, compacts long conversations in prefix-cache-friendly chunks (`target_fill_ratio=0.75`), and retrieves relevant dropped turns via BM25 into the final user message.
+   - OpenAI-compatible hysteresis sliding-window + BM25 retrieval + middle-truncation proxy sitting in front of `vllm-inkling2`.
+   - Auto-discovers `max_model_len` from upstream `/v1/models`, passes short conversations through unchanged, deterministically middle-truncates oversized individual `role="tool"` outputs (and emergency single-unit overflows), compacts long conversations in prefix-cache-friendly chunks (`target_fill_ratio=0.75`), and retrieves relevant dropped turns via BM25 into the final user message.
    - Exposed externally via a MetalLB `LoadBalancer` Service (`sapwood-proxy:8000`).
 2. **`vllm-inkling2`** (`ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2:latest`)
    - Requests 4× NVIDIA GPUs (`nvidia.com/gpu: "4"`, e.g. NVIDIA A16), mounts 16 GiB `/dev/shm` for TP=4 NCCL, persists HuggingFace weights on `vllm-hf-cache-pvc` (100 GiB, `rbd-nvme-retain`), and connects to `sapwood-kv:7676` using the shared auth token file.
@@ -77,10 +77,11 @@ Every `/v1/chat/completions` response through `sapwood-proxy` includes diagnosti
 - `X-Sapwood-Window-Applied`: `true` or `false`
 - `X-Sapwood-Messages-Dropped`: number of older atomic conversation units omitted from the active window
 - `X-Sapwood-Retrieved-Turns`: number of omitted turns injected into the latest user message via BM25
+- `X-Sapwood-Messages-Truncated`: number of oversized messages middle-truncated (preserving head + tail)
 - `X-Sapwood-Input-Tokens` / `X-Sapwood-Context-Limit`: measured/estimated prompt tokens vs discovered `max_model_len`
 
 ## Notes
 
 - **Debug shell**: set `DEBUG_SHELL: "1"` in `vllm-inkling2.yaml` (and temporarily disable probes or `kubectl exec` during startup grace) if you want an interactive shell inside the GPU pod.
 - **Updating `VLLM_ARGS`**: `vllm-inkling2.yaml` uses `--max-model-len=auto` and omits `--gpu-memory-utilization` for vLLM's extensible auto KV cache sizing.
-- **Live verification**: HMA KV cache expansion (11,136 blocks / 5.44 GiB on 4× A16) has been verified live; watch both `vllm-inkling2` and `sapwood-kv` logs on first multi-turn inference to confirm TP=4 shard store/load and `sapwood-proxy` windowing end-to-end.
+- **Live verification**: HMA KV cache expansion (11,136 blocks / 5.44 GiB on 4× A16, `max_model_len: 292736`) and `sapwood-proxy` windowing have been verified live; watch `vllm-inkling2` and `sapwood-kv` logs to verify TP=4 disk KV store/load behavior as well.

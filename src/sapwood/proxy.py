@@ -86,6 +86,12 @@ class ProxyConfig:
     rag_top_k: int = 4
     rag_budget_ratio: float = 0.08
     rag_max_chars_per_turn: int = 2400
+    # Deterministic middle-truncation for oversized individual messages
+    enable_middle_truncation: bool = True
+    # 0 = auto (base_input_budget * max_tool_output_ratio)
+    max_tool_output_tokens: int = 0
+    # Fraction of base input budget allowed for a single role="tool" message (0 disables proactive cap)
+    max_tool_output_ratio: float = 0.35
     upstream_timeout: float = 600.0
     tokenize_timeout: float = 15.0
     max_tracked_conversations: int = 4096
@@ -98,6 +104,12 @@ class ProxyConfig:
             raise ValueError(f"target_fill_ratio must be in [0.1, 0.98], got {self.target_fill_ratio!r}")
         if not (0.0 <= float(self.rag_budget_ratio) <= 0.5):
             raise ValueError(f"rag_budget_ratio must be in [0.0, 0.5], got {self.rag_budget_ratio!r}")
+        if not (0.0 <= float(self.max_tool_output_ratio) <= 0.95):
+            raise ValueError(
+                f"max_tool_output_ratio must be in [0.0, 0.95], got {self.max_tool_output_ratio!r}"
+            )
+        if int(self.max_tool_output_tokens) < 0:
+            raise ValueError("max_tool_output_tokens must be >= 0")
         if int(self.min_recent_units) < 1:
             raise ValueError("min_recent_units must be >= 1")
         if float(self.upstream_timeout) <= 0:
@@ -156,6 +168,139 @@ def estimate_tools_tokens(tools: Any) -> int:
         return max(16, int(len(raw) / 3.2) + 32)
     except Exception:
         return 0
+
+
+def middle_truncate_text(text: str, max_chars: int) -> tuple[str, bool]:
+    """Middle-truncate *text* to fit within *max_chars*, preserving head and tail.
+
+    Returns ``(result_text, was_truncated)``.  Snaps cut points to nearby
+    newline boundaries when possible so code/log lines stay intact.
+    """
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text, False
+
+    if max_chars < 40:
+        return text[:max_chars], True
+
+    compact_marker = "\n...[truncated]...\n"
+    if max_chars < 180:
+        budget = max_chars - len(compact_marker)
+        head_len = budget // 2
+        tail_len = budget - head_len
+        return f"{text[:head_len]}{compact_marker}{text[len(text) - tail_len:]}", True
+
+    # Reserve space for the descriptive marker (exact length verified below)
+    est_marker_len = 112
+    budget = max(40, max_chars - est_marker_len)
+    head_target = budget // 2
+    tail_target = budget - head_target
+
+    # Snap head cut back to a nearby newline if one exists in the last 200 chars
+    head_end = head_target
+    snap_lo = max(head_target // 2, head_target - 200)
+    nl_head = text.rfind("\n", snap_lo, head_target)
+    if nl_head != -1:
+        head_end = nl_head
+
+    # Snap tail cut forward to a nearby newline if one exists in the next 200 chars
+    tail_start = len(text) - tail_target
+    snap_hi = min(len(text) - (tail_target // 2), tail_start + 200)
+    nl_tail = text.find("\n", tail_start, snap_hi)
+    if nl_tail != -1:
+        tail_start = nl_tail + 1
+
+    omitted = tail_start - head_end
+    if omitted <= 0:
+        return text, False
+
+    marker = (
+        f"\n\n... [Sapwood truncated {omitted:,} middle chars "
+        f"(~{max(1, int(omitted / 3.2)):,} tokens) to fit context window] ...\n\n"
+    )
+    out = f"{text[:head_end]}{marker}{text[tail_start:]}"
+    if len(out) > max_chars:
+        # Trim slightly from head_end so output strictly obeys max_chars
+        excess = len(out) - max_chars
+        head_end = max(16, head_end - excess)
+        omitted = max(1, tail_start - head_end)
+        marker = (
+            f"\n\n... [Sapwood truncated {omitted:,} middle chars "
+            f"(~{max(1, int(omitted / 3.2)):,} tokens) to fit context window] ...\n\n"
+        )
+        out = f"{text[:head_end]}{marker}{text[tail_start:]}"
+        if len(out) > max_chars:
+            out = out[:max_chars]
+    return out, True
+
+
+def middle_truncate_message(
+    msg: dict[str, Any],
+    max_chars: int,
+) -> tuple[dict[str, Any], bool]:
+    """Return a copy of *msg* whose text content is middle-truncated to *max_chars*.
+
+    Never mutates *msg* in place. Supports both plain string ``content`` and
+    multimodal list ``content`` (preserving non-text items such as images).
+    """
+    if max_chars <= 0:
+        return msg, False
+    content = msg.get("content")
+    if isinstance(content, str):
+        new_text, changed = middle_truncate_text(content, max_chars)
+        if not changed:
+            return msg, False
+        copied = copy.deepcopy(msg)
+        copied["content"] = new_text
+        return copied, True
+
+    if isinstance(content, list):
+        text_indices = [
+            i
+            for i, item in enumerate(content)
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        if not text_indices:
+            return msg, False
+        total_len = sum(len(content[i]["text"]) for i in text_indices)
+        if total_len <= max_chars:
+            return msg, False
+
+        copied = copy.deepcopy(msg)
+        new_content = copied["content"]
+        changed_any = False
+        remaining_budget = max_chars
+        remaining_len = total_len
+        for pos, idx in enumerate(text_indices):
+            txt = new_content[idx]["text"]
+            if pos == len(text_indices) - 1:
+                share = max(32, remaining_budget)
+            else:
+                share = max(32, int(remaining_budget * (len(txt) / max(1, remaining_len))))
+            remaining_len -= len(txt)
+            if len(txt) > share:
+                trunc_txt, changed = middle_truncate_text(txt, share)
+                if changed:
+                    new_content[idx]["text"] = trunc_txt
+                    changed_any = True
+                remaining_budget = max(32, remaining_budget - len(new_content[idx]["text"]))
+            else:
+                remaining_budget = max(32, remaining_budget - len(txt))
+        return (copied, True) if changed_any else (msg, False)
+
+    return msg, False
+
+
+def _message_text_len(msg: dict[str, Any]) -> int:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        return sum(
+            len(item["text"])
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        )
+    return 0
 
 
 def split_pinned_and_units(
@@ -228,6 +373,48 @@ def _conversation_fingerprint(
 # ---------------------------------------------------------------------------
 
 
+def _extract_focused_snippet(
+    full_text: str,
+    query_words: list[str],
+    idf: dict[str, float],
+    max_chars: int,
+) -> str:
+    """Extract a *max_chars* snippet from *full_text*, centered around the
+    highest-IDF matched query term if it occurs deep inside a long message.
+    """
+    if max_chars <= 0 or len(full_text) <= max_chars:
+        return full_text
+
+    lowered = full_text.lower()
+    ranked_terms = sorted(set(query_words), key=lambda w: idf.get(w, 0.0), reverse=True)
+    match_pos = -1
+    for term in ranked_terms:
+        pos = lowered.find(term)
+        if pos != -1:
+            match_pos = pos
+            break
+
+    if match_pos > max_chars // 2:
+        half = max(32, (max_chars - 10) // 2)
+        start = max(0, match_pos - half)
+        end = min(len(full_text), start + max_chars - 10)
+        start = max(0, end - (max_chars - 10))
+        if start > 0:
+            nl = full_text.find("\n", start, min(match_pos, start + 120))
+            if nl != -1:
+                start = nl + 1
+        if end < len(full_text):
+            nl = full_text.rfind("\n", max(match_pos, end - 120), end)
+            if nl != -1:
+                end = nl
+        prefix = "...\n" if start > 0 else ""
+        suffix = "\n..." if end < len(full_text) else ""
+        return f"{prefix}{full_text[start:end].strip()}{suffix}"
+
+    snip, _ = middle_truncate_text(full_text, max_chars)
+    return snip
+
+
 def retrieve_dropped_units(
     dropped_units: list[list[dict[str, Any]]],
     query_text: str,
@@ -236,8 +423,9 @@ def retrieve_dropped_units(
     token_budget: int = 2048,
     max_chars_per_turn: int = 2400,
 ) -> list[tuple[int, str]]:
-    """Score *dropped_units* with Okapi BM25/IDF and return up to *top_k*
-    relevant snippets within *token_budget*, ordered chronologically.
+    """Score *dropped_units* with Okapi BM25/IDF over their full text and
+    return up to *top_k* relevant focused snippets within *token_budget*,
+    ordered chronologically.
     """
     if not dropped_units or top_k <= 0 or token_budget <= 32:
         return []
@@ -246,11 +434,13 @@ def retrieve_dropped_units(
         return []
 
     docs: list[dict[str, Any]] = []
-    snippets: list[str] = []
+    full_texts: list[str] = []
     for idx, unit in enumerate(dropped_units):
-        snippet = _unit_text(unit, max_chars=max_chars_per_turn)
-        snippets.append(snippet)
-        docs.append({"idx": idx, "tokens": _word_tokens(snippet)})
+        # Index full text (capped at 200K chars/unit for safety) so keywords
+        # deep inside long tool outputs remain discoverable by BM25.
+        full = _unit_text(unit, max_chars=200_000)
+        full_texts.append(full)
+        docs.append({"idx": idx, "tokens": _word_tokens(full)})
 
     lengths = [len(d["tokens"]) for d in docs]
     avg_dl = (sum(lengths) / len(lengths)) if lengths else 0.0
@@ -271,27 +461,27 @@ def retrieve_dropped_units(
         return []
 
     scored.sort(key=lambda pair: (-pair[0], -pair[1]))
-    chosen_indices: list[int] = []
+    chosen_snippets: dict[int, str] = {}
     used_tokens = 24  # wrapper framing
     for _, idx in scored:
-        if len(chosen_indices) >= top_k:
+        if len(chosen_snippets) >= top_k:
             break
-        snip = snippets[idx]
-        if not snip:
+        full = full_texts[idx]
+        if not full:
             continue
+        snip = _extract_focused_snippet(full, query_words, idf, max_chars_per_turn)
         est = max(8, int(len(snip) / 3.2) + 6)
         if used_tokens + est > token_budget:
-            if not chosen_indices:
-                # Trim the top hit to fit budget if nothing selected yet
+            if not chosen_snippets:
                 avail_chars = max(80, int((token_budget - used_tokens - 16) * 3.0))
-                snippets[idx] = snip[:avail_chars].rstrip() + "..."
-                chosen_indices.append(idx)
+                chosen_snippets[idx] = _extract_focused_snippet(
+                    full, query_words, idf, avail_chars
+                )
             continue
         used_tokens += est
-        chosen_indices.append(idx)
+        chosen_snippets[idx] = snip
 
-    chosen_indices.sort()
-    return [(idx, snippets[idx]) for idx in chosen_indices]
+    return [(idx, chosen_snippets[idx]) for idx in sorted(chosen_snippets)]
 
 
 def _inject_rag_into_last_user(
@@ -347,6 +537,7 @@ class WindowResult:
     context_limit: int
     input_budget: int
     cut_index: int
+    truncated_messages: int = 0
 
 
 class ConversationWindowManager:
@@ -375,6 +566,27 @@ class ConversationWindowManager:
             while len(self._cuts) > self.config.max_tracked_conversations:
                 self._cuts.popitem(last=False)
 
+    def _deterministic_tool_cap_chars(self, context_limit: int) -> int:
+        """Return a session-stable character cap for individual ``role="tool"``
+        messages so identical tool outputs truncate identically across turns
+        (preserving KV prefix cache hits).
+        """
+        if not self.config.enable_middle_truncation:
+            return 0
+        if self.config.max_tool_output_tokens > 0:
+            cap_tokens = int(self.config.max_tool_output_tokens)
+        elif self.config.max_tool_output_ratio > 0.0:
+            max_reserve = max(64, int(context_limit * 0.75))
+            base_reserve = min(int(self.config.reserve_output_tokens), max_reserve)
+            base_input_budget = max(
+                128,
+                context_limit - base_reserve - int(self.config.safety_margin_tokens),
+            )
+            cap_tokens = max(256, int(base_input_budget * float(self.config.max_tool_output_ratio)))
+        else:
+            return 0
+        return max(512, int(cap_tokens * 3.2))
+
     def apply(
         self,
         *,
@@ -385,7 +597,9 @@ class ConversationWindowManager:
         requested_max_tokens: int | None = None,
         tokenize_fn: Callable[[list[dict[str, Any]]], int | None] | None = None,
     ) -> WindowResult:
-        """Fit *messages* within *context_limit* using hysteresis + BM25 RAG."""
+        """Fit *messages* within *context_limit* using hysteresis + BM25 RAG
+        and deterministic middle-truncation for oversized messages.
+        """
         if not messages or context_limit <= 0:
             return WindowResult(
                 messages=messages,
@@ -396,6 +610,7 @@ class ConversationWindowManager:
                 context_limit=context_limit,
                 input_budget=context_limit,
                 cut_index=0,
+                truncated_messages=0,
             )
 
         reserve = max(
@@ -407,8 +622,8 @@ class ConversationWindowManager:
         reserve = min(reserve, max_reserve)
         input_budget = max(128, context_limit - reserve - int(self.config.safety_margin_tokens))
 
-        pinned, units = split_pinned_and_units(messages)
-        if not units:
+        pinned, orig_units = split_pinned_and_units(messages)
+        if not orig_units:
             return WindowResult(
                 messages=messages,
                 window_applied=False,
@@ -418,38 +633,66 @@ class ConversationWindowManager:
                 context_limit=context_limit,
                 input_budget=input_budget,
                 cut_index=0,
+                truncated_messages=0,
             )
 
-        conv_key = _conversation_fingerprint(model, pinned, units)
+        conv_key = _conversation_fingerprint(model, pinned, orig_units)
         saved_cut = self._get_cut(conv_key)
         # If client shortened/rewound history past saved_cut, reset
-        if saved_cut >= len(units):
+        if saved_cut >= len(orig_units):
             saved_cut = 0
             self._set_cut(conv_key, 0)
+
+        # Layer 1: Deterministic middle-truncation for oversized role="tool"
+        # messages (runs before fast-path so the same tool message always
+        # serializes byte-identically on every turn -> KV prefix cache safe).
+        # Full orig_units are retained for BM25 retrieval over dropped turns.
+        tool_cap_chars = self._deterministic_tool_cap_chars(context_limit)
+        units: list[list[dict[str, Any]]] = []
+        truncated_positions: set[tuple[int, int]] = set()
+        for u_idx, unit in enumerate(orig_units):
+            if u_idx < saved_cut or tool_cap_chars <= 0:
+                units.append(unit)
+                continue
+            new_unit: list[dict[str, Any]] | None = None
+            for m_idx, msg in enumerate(unit):
+                if msg.get("role") == "tool" and _message_text_len(msg) > tool_cap_chars:
+                    trunc_msg, changed = middle_truncate_message(msg, tool_cap_chars)
+                    if changed:
+                        if new_unit is None:
+                            new_unit = list(unit)
+                        new_unit[m_idx] = trunc_msg
+                        truncated_positions.add((u_idx, m_idx))
+            units.append(new_unit if new_unit is not None else unit)
 
         tools_est = estimate_tools_tokens(tools)
         pinned_est = sum(estimate_message_tokens(m) for m in pinned)
         unit_ests = [sum(estimate_message_tokens(m) for m in u) for u in units]
         full_est = tools_est + pinned_est + sum(unit_ests)
 
+        def flatten(start_cut: int) -> list[dict[str, Any]]:
+            out = list(pinned)
+            for u in units[start_cut:]:
+                out.extend(u)
+            return out
+
+        def kept_truncated_count(start_cut: int) -> int:
+            return sum(1 for u_idx, _ in truncated_positions if u_idx >= start_cut)
+
         # Fast path: no prior compaction and well under budget -> skip /tokenize
         if saved_cut == 0 and full_est < int(input_budget * 0.65):
+            trunc_kept = kept_truncated_count(0)
             return WindowResult(
-                messages=messages,
-                window_applied=False,
+                messages=flatten(0) if trunc_kept > 0 else messages,
+                window_applied=trunc_kept > 0,
                 dropped_units=0,
                 retrieved_units=0,
                 input_tokens=full_est,
                 context_limit=context_limit,
                 input_budget=input_budget,
                 cut_index=0,
+                truncated_messages=trunc_kept,
             )
-
-        def flatten(start_cut: int) -> list[dict[str, Any]]:
-            out = list(pinned)
-            for u in units[start_cut:]:
-                out.extend(u)
-            return out
 
         def measure(msgs: list[dict[str, Any]], est: int) -> tuple[int, float]:
             if tokenize_fn is not None:
@@ -480,7 +723,6 @@ class ConversationWindowManager:
                 int(input_budget * self.config.target_fill_ratio) - rag_budget,
             )
             max_cut = max(0, len(units) - self.config.min_recent_units)
-            # Ensure we drop at least 1 unit when possible
             kept_est = sum(unit_ests[cut:])
             base_tokens = (tools_est + pinned_est) * scale
             new_cut = cut
@@ -509,7 +751,76 @@ class ConversationWindowManager:
                 current_est = tools_est + pinned_est + sum(unit_ests[cut:])
                 current_tokens, scale = measure(current_msgs, current_est)
 
-        if cut == 0:
+        # Layer 2: Emergency single-unit overflow guard.
+        # If even the final single unit (e.g. a batch of large parallel tool
+        # results or one giant user paste) exceeds input_budget on its own,
+        # middle-truncate its largest messages until it fits so vLLM never 400s.
+        if self.config.enable_middle_truncation and current_tokens > input_budget:
+            last_u_idx = len(units) - 1
+            final_unit = list(units[last_u_idx])
+            for _ in range(6):
+                if current_tokens <= input_budget:
+                    break
+                fixed_tokens = int((tools_est + pinned_est) * scale)
+                avail_unit_tokens = max(64, input_budget - fixed_tokens)
+                # Prefer shrinking role="tool" messages first; fall back to all
+                # messages in the final unit if tool text isn't enough.
+                tool_indices = [
+                    i
+                    for i, m in enumerate(final_unit)
+                    if m.get("role") == "tool" and _message_text_len(m) > 256
+                ]
+                non_tool_est = sum(
+                    estimate_message_tokens(m)
+                    for i, m in enumerate(final_unit)
+                    if i not in tool_indices
+                )
+                if tool_indices and (non_tool_est * scale) < (avail_unit_tokens * 0.85):
+                    target_indices = tool_indices
+                    target_tokens_pool = max(
+                        64, int((avail_unit_tokens - non_tool_est * scale) * 0.90)
+                    )
+                else:
+                    target_indices = [
+                        i for i, m in enumerate(final_unit) if _message_text_len(m) > 128
+                    ]
+                    target_tokens_pool = max(64, int(avail_unit_tokens * 0.90))
+
+                if not target_indices:
+                    break
+
+                total_chars = sum(_message_text_len(final_unit[i]) for i in target_indices)
+                if total_chars <= 0:
+                    break
+                # Convert token pool to character pool using calibrated scale
+                chars_per_tok = 3.2 / max(0.25, scale)
+                total_target_chars = max(128, int(target_tokens_pool * chars_per_tok))
+                if total_target_chars >= total_chars:
+                    # Tokenizer is denser than expected; shrink by ratio of budget/current
+                    shrink = max(0.25, (input_budget / max(1, current_tokens)) * 0.85)
+                    total_target_chars = max(128, int(total_chars * shrink))
+
+                changed_round = False
+                for m_idx in target_indices:
+                    msg_len = _message_text_len(final_unit[m_idx])
+                    share = max(128, int(total_target_chars * (msg_len / total_chars)))
+                    if msg_len > share:
+                        trunc_msg, changed = middle_truncate_message(final_unit[m_idx], share)
+                        if changed:
+                            final_unit[m_idx] = trunc_msg
+                            truncated_positions.add((last_u_idx, m_idx))
+                            changed_round = True
+                if not changed_round:
+                    break
+
+                units[last_u_idx] = final_unit
+                unit_ests[last_u_idx] = sum(estimate_message_tokens(m) for m in final_unit)
+                current_msgs = flatten(cut)
+                current_est = tools_est + pinned_est + sum(unit_ests[cut:])
+                current_tokens, scale = measure(current_msgs, current_est)
+
+        trunc_kept = kept_truncated_count(cut)
+        if cut == 0 and trunc_kept == 0:
             return WindowResult(
                 messages=messages,
                 window_applied=False,
@@ -519,18 +830,19 @@ class ConversationWindowManager:
                 context_limit=context_limit,
                 input_budget=input_budget,
                 cut_index=0,
+                truncated_messages=0,
             )
 
-        # BM25 retrieval over dropped units[0:cut], injected into the final user
-        # message so [pinned] + units[cut:-1] stays 100% KV-prefix-cacheable.
+        # BM25 retrieval over dropped orig_units[0:cut], injected into the final
+        # user message so [pinned] + units[cut:-1] stays 100% KV-prefix-cacheable.
         retrieved: list[tuple[int, str]] = []
         final_msgs = current_msgs
-        if self.config.rag_top_k > 0 and final_msgs and final_msgs[-1].get("role") == "user":
+        if cut > 0 and self.config.rag_top_k > 0 and final_msgs and final_msgs[-1].get("role") == "user":
             avail_for_rag = min(rag_budget, max(0, input_budget - current_tokens))
             if avail_for_rag > 48:
                 query_text = extract_message_text(final_msgs[-1])
                 retrieved = retrieve_dropped_units(
-                    units[:cut],
+                    orig_units[:cut],
                     query_text,
                     top_k=self.config.rag_top_k,
                     token_budget=avail_for_rag,
@@ -555,6 +867,7 @@ class ConversationWindowManager:
             context_limit=context_limit,
             input_budget=input_budget,
             cut_index=cut,
+            truncated_messages=trunc_kept,
         )
 
 
@@ -887,6 +1200,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             "X-Sapwood-Window-Applied": "true" if result.window_applied else "false",
             "X-Sapwood-Messages-Dropped": str(result.dropped_units),
             "X-Sapwood-Retrieved-Turns": str(result.retrieved_units),
+            "X-Sapwood-Messages-Truncated": str(result.truncated_messages),
             "X-Sapwood-Input-Tokens": str(result.input_tokens),
             "X-Sapwood-Context-Limit": str(result.context_limit),
         }
@@ -904,9 +1218,9 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 payload["max_tokens"] = avail_out
 
         log.info(
-            "windowed chat request model=%s cut=%d retrieved=%d tokens=%d/%d",
+            "windowed chat request model=%s cut=%d retrieved=%d truncated=%d tokens=%d/%d",
             model, result.dropped_units, result.retrieved_units,
-            result.input_tokens, result.context_limit,
+            result.truncated_messages, result.input_tokens, result.context_limit,
         )
         return json.dumps(payload, separators=(",", ":")).encode("utf-8"), headers
 
@@ -942,6 +1256,13 @@ def _env_int(name: str, default: int) -> int:
 def _env_float(name: str, default: float) -> float:
     val = os.environ.get(name, "").strip()
     return float(val) if val else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    val = os.environ.get(name, "").strip().lower()
+    if not val:
+        return default
+    return val in ("1", "true", "yes", "on")
 
 
 def _run_healthcheck(port: int) -> int:
@@ -1011,6 +1332,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Fraction of input budget reserved for BM25 retrieved context",
     )
     p.add_argument(
+        "--max-tool-output-tokens",
+        type=int,
+        default=_env_int("SAPWOOD_PROXY_MAX_TOOL_OUTPUT_TOKENS", 0),
+        help="Explicit token cap per role=tool message before middle-truncation (0 = auto via ratio)",
+    )
+    p.add_argument(
+        "--max-tool-output-ratio",
+        type=float,
+        default=_env_float("SAPWOOD_PROXY_MAX_TOOL_OUTPUT_RATIO", 0.35),
+        help="Fraction of base input budget allowed per role=tool message (default 0.35, 0 disables proactive cap)",
+    )
+    p.add_argument(
+        "--no-middle-truncation",
+        action="store_true",
+        default=not _env_bool("SAPWOOD_PROXY_MIDDLE_TRUNCATION", True),
+        help="Disable middle-truncation of oversized individual messages",
+    )
+    p.add_argument(
         "--upstream-timeout",
         type=float,
         default=_env_float("SAPWOOD_PROXY_UPSTREAM_TIMEOUT", 600.0),
@@ -1044,6 +1383,9 @@ def main(argv: list[str] | None = None) -> int:
         min_recent_units=args.min_recent_units,
         rag_top_k=args.rag_top_k,
         rag_budget_ratio=args.rag_budget_ratio,
+        enable_middle_truncation=not args.no_middle_truncation,
+        max_tool_output_tokens=args.max_tool_output_tokens,
+        max_tool_output_ratio=args.max_tool_output_ratio,
         upstream_timeout=args.upstream_timeout,
     )
     server = SapwoodProxyServer(cfg)
