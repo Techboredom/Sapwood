@@ -23,7 +23,7 @@ on:
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443
-  IMAGE_NAME: ctr.int.techboredom.com:8443/sapwood/sapwood-vllm-inkling2
+  IMAGE_NAME: ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2
 
 jobs:
   build-and-push:
