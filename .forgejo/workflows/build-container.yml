@@ -24,7 +24,7 @@ env:
 jobs:
   test:
     name: Run test suite
-    runs-on: ubuntu-latest
+    runs-on: docker
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,7 +43,7 @@ jobs:
   build-and-push:
     name: Build & push container image
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: docker
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
