@@ -1,0 +1,117 @@
+name: Build & Push vLLM Inkling2 Container
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+      - "[0-9]*.*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_version:
+        description: "Optional explicit image tag override (defaults to <pyproject-version>-<short-sha>)"
+        required: false
+        default: ""
+      vllm_image:
+        description: "Base vLLM image (defaults to vllm/vllm-openai:nightly)"
+        required: false
+        default: "vllm/vllm-openai:nightly"
+
+env:
+  REGISTRY: ctr.int.techboredom.com:8443
+  IMAGE_NAME: ctr.int.techboredom.com:8443/sapwood/sapwood-vllm-inkling2
+
+jobs:
+  build-and-push:
+    name: Build & push vLLM Inkling2 image
+    runs-on: docker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate entrypoint script syntax
+        shell: bash
+        run: bash -n docker/vllm-entrypoint.sh
+
+      - name: Compute build version and image tags
+        id: meta
+        shell: bash
+        env:
+          MANUAL_VERSION: ${{ inputs.build_version }}
+          INPUT_VLLM_IMAGE: ${{ inputs.vllm_image }}
+        run: |
+          set -euo pipefail
+
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          PYPROJECT_VERSION="$(python3 -c 'import pathlib, re; m = re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("pyproject.toml").read_text(encoding="utf-8"), re.M); assert m, "version not found"; print(m.group(1))')"
+          VLLM_IMAGE="${INPUT_VLLM_IMAGE:-vllm/vllm-openai:nightly}"
+
+          TAGS=()
+          if [[ -n "${MANUAL_VERSION:-}" ]]; then
+            BUILD_VERSION="$MANUAL_VERSION"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+            BUILD_VERSION="${RAW_TAG#v}"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            # Also update :latest for non-prerelease tags (no hyphen suffix)
+            if [[ "$BUILD_VERSION" != *-* ]]; then
+              TAGS+=("${IMAGE_NAME}:latest")
+            fi
+          else
+            BUILD_VERSION="${PYPROJECT_VERSION}-${SHORT_SHA}"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+              TAGS+=("${IMAGE_NAME}:latest")
+            fi
+          fi
+
+          echo "build_version=${BUILD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "vllm_image=${VLLM_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved build_version=${BUILD_VERSION}"
+          echo "Resolved vllm_image=${VLLM_IMAGE}"
+          printf 'Image tags:\n'
+          printf '  - %s\n' "${TAGS[@]}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Use the host Docker daemon driver so Buildx inherits any internal
+          # CA certificates / registry configuration for ctr.int.techboredom.com:8443.
+          driver: docker
+
+      - name: Log in to container registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.vllm-inkling2
+          pull: true
+          build-args: |
+            VLLM_IMAGE=${{ steps.meta.outputs.vllm_image }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.build_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.base.name=${{ steps.meta.outputs.vllm_image }}

@@ -1,0 +1,55 @@
+# syntax=docker/dockerfile:1
+#
+# vLLM + SapwoodKVConnector image configured for thinkingmachines/Inkling-2-Mini
+# on 4x Ampere GPUs (e.g. NVIDIA A16) using vLLM's extensible auto KV cache
+# sizing (--max-model-len=auto, omitting --gpu-memory-utilization).
+#
+# Requires vLLM nightly (>= 0.35.0+nightly, containing PR #69165 for Inkling 2
+# Ampere/Ada SM80/SM86/SM89 support and extensible KV cache auto-sizing).
+
+ARG VLLM_IMAGE=vllm/vllm-openai:nightly
+FROM ${VLLM_IMAGE}
+
+LABEL org.opencontainers.image.title="sapwood-vllm-inkling2" \
+      org.opencontainers.image.description="vLLM nightly with SapwoodKVConnector for Inkling 2 Mini on 4x Ampere GPUs" \
+      org.opencontainers.image.licenses="MIT"
+
+# Install sapwood into vLLM's active Python (100% stdlib; --no-deps keeps
+# vLLM/PyTorch/CUDA untouched). Handles both uv-based (modern vllm-openai)
+# and pip-based images, inside or outside a virtualenv.
+WORKDIR /opt/sapwood
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN if command -v uv >/dev/null 2>&1; then \
+        if python3 -c "import sys; raise SystemExit(0 if sys.prefix != sys.base_prefix else 1)"; then \
+            uv pip install --python "$(command -v python3)" --no-cache --no-deps . ; \
+        else \
+            uv pip install --system --python "$(command -v python3)" --no-cache --no-deps . ; \
+        fi ; \
+    else \
+        python3 -m pip install --no-cache-dir --no-deps . ; \
+    fi \
+    && python3 -c "import importlib.util, sapwood, sapwood.vllm_adapter; assert importlib.util.find_spec('vllm') is not None, 'vllm not found in active python3'; print('sapwood', sapwood.__version__, 'installed alongside vllm')"
+
+COPY docker/vllm-entrypoint.sh /usr/local/bin/sapwood-vllm-entrypoint.sh
+RUN chmod +x /usr/local/bin/sapwood-vllm-entrypoint.sh
+
+# Default Inkling 2 Mini 4x-GPU args with vLLM auto KV cache sizing:
+# - --max-model-len=auto refits to the longest context that fits post-warmup
+# - omitting --gpu-memory-utilization lets vLLM's extensible KV cache auto-size
+ENV MODEL_ID=thinkingmachines/Inkling-2-Mini \
+    VLLM_HOST=0.0.0.0 \
+    VLLM_PORT=8000 \
+    VLLM_ARGS="--served-model-name=inkling-2-mini --tensor-parallel-size=4 --max-model-len=auto --max-num-seqs=4 --reasoning-parser=inkling --enable-auto-tool-choice --tool-call-parser=inkling" \
+    DEBUG_SHELL=0 \
+    # Sapwood KV cache server connection
+    SAPWOOD_SERVER_HOST=sapwood-kv \
+    SAPWOOD_SERVER_PORT=7676 \
+    SAPWOOD_TIMEOUT=60.0 \
+    SAPWOOD_TLS=false \
+    SAPWOOD_TLS_INSECURE_SKIP_VERIFY=false
+
+WORKDIR /workspace
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/sapwood-vllm-entrypoint.sh"]
