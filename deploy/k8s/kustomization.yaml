@@ -7,3 +7,4 @@ resources:
   - namespace.yaml
   - sapwood-server.yaml
   - vllm-inkling2.yaml
+  - sapwood-proxy.yaml

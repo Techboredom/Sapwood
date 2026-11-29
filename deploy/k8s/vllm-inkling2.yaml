@@ -153,12 +153,8 @@ metadata:
     app.kubernetes.io/name: vllm-inkling2
     app.kubernetes.io/component: inference
     app.kubernetes.io/part-of: sapwood
-  # Optional MetalLB annotations (uncomment if you want a specific pool or IP):
-  # annotations:
-  #   metallb.universe.tf/address-pool: default
-  #   metallb.universe.tf/loadBalancerIPs: "192.168.x.y"
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: vllm-inkling2
   ports:

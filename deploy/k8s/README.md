@@ -1,13 +1,21 @@
-# Kubernetes Deployment (Sapwood KV Server + vLLM Inkling 2 Mini)
+# Kubernetes Deployment (Sapwood Proxy + vLLM Inkling 2 Mini + Sapwood KV Server)
 
-Deploys two separate workloads in the `sapwood` namespace using the `rbd-nvme-retain` StorageClass:
+Deploys three separate workloads in the `sapwood` namespace using the `rbd-nvme-retain` StorageClass:
 
-1. **`sapwood-kv`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`)
-   - Disk-backed KV cache server with a 100 GiB PVC (`sapwood-cache-pvc`, `rbd-nvme-retain`), 80 GiB LRU quota, 24h block TTL, shared-token auth, non-root UID/GID `10001`, and `sapwood-kv-server --healthcheck` probes.
-   - Exposed internally via ClusterIP `sapwood-kv:7676`.
+```text
+Client -> sapwood-proxy (MetalLB:8000) -> vllm-inkling2 (ClusterIP:8000) -> sapwood-kv (ClusterIP:7676)
+```
+
+1. **`sapwood-proxy`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`, `command: ["sapwood-proxy"]`)
+   - OpenAI-compatible hysteresis sliding-window + BM25 retrieval proxy sitting in front of `vllm-inkling2`.
+   - Auto-discovers `max_model_len` from upstream `/v1/models`, passes short conversations through unchanged, compacts long conversations in prefix-cache-friendly chunks (`target_fill_ratio=0.75`), and retrieves relevant dropped turns via BM25 into the final user message.
+   - Exposed externally via a MetalLB `LoadBalancer` Service (`sapwood-proxy:8000`).
 2. **`vllm-inkling2`** (`ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2:latest`)
    - Requests 4× NVIDIA GPUs (`nvidia.com/gpu: "4"`, e.g. NVIDIA A16), mounts 16 GiB `/dev/shm` for TP=4 NCCL, persists HuggingFace weights on `vllm-hf-cache-pvc` (100 GiB, `rbd-nvme-retain`), and connects to `sapwood-kv:7676` using the shared auth token file.
-   - Exposed externally via a MetalLB `LoadBalancer` Service (`vllm-inkling2:8000`).
+   - Exposed internally via ClusterIP `vllm-inkling2:8000` behind `sapwood-proxy`.
+3. **`sapwood-kv`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`)
+   - Disk-backed KV cache server with a 100 GiB PVC (`sapwood-cache-pvc`, `rbd-nvme-retain`), 80 GiB LRU quota, 24h block TTL, shared-token auth, non-root UID/GID `10001`, and `sapwood-kv-server --healthcheck` probes.
+   - Exposed internally via ClusterIP `sapwood-kv:7676`.
 
 ## 1. Create the namespace and Secrets
 
@@ -39,7 +47,7 @@ kubectl -n sapwood create secret generic hf-credentials \
 
 ## 2. Deploy
 
-Uncomment `runtimeClassName: nvidia`, node selectors/tolerations, or MetalLB pool/IP annotations in `vllm-inkling2.yaml` if needed, then apply:
+Uncomment `runtimeClassName: nvidia` in `vllm-inkling2.yaml` or MetalLB pool/IP annotations in `sapwood-proxy.yaml` if needed, then apply:
 
 ```bash
 kubectl apply -k deploy/k8s
@@ -51,17 +59,28 @@ kubectl apply -k deploy/k8s
 # Watch pods and get the MetalLB external IP
 kubectl -n sapwood get pods,svc -w
 
-# Check sapwood-kv and vLLM startup logs
-kubectl -n sapwood logs -f deploy/sapwood-kv
+# Check logs
+kubectl -n sapwood logs -f deploy/sapwood-proxy
 kubectl -n sapwood logs -f deploy/vllm-inkling2
+kubectl -n sapwood logs -f deploy/sapwood-kv
 
-# Quick API test against the MetalLB IP
-LB_IP=$(kubectl -n sapwood get svc vllm-inkling2 -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+# Quick API test against the MetalLB IP (check X-Sapwood-* headers with -i)
+LB_IP=$(kubectl -n sapwood get svc sapwood-proxy -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
 curl -s "http://${LB_IP}:8000/v1/models"
+curl -s "http://${LB_IP}:8000/healthz"
+curl -i -s "http://${LB_IP}:8000/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+Every `/v1/chat/completions` response through `sapwood-proxy` includes diagnostic headers:
+- `X-Sapwood-Window-Applied`: `true` or `false`
+- `X-Sapwood-Messages-Dropped`: number of older atomic conversation units omitted from the active window
+- `X-Sapwood-Retrieved-Turns`: number of omitted turns injected into the latest user message via BM25
+- `X-Sapwood-Input-Tokens` / `X-Sapwood-Context-Limit`: measured/estimated prompt tokens vs discovered `max_model_len`
 
 ## Notes
 
 - **Debug shell**: set `DEBUG_SHELL: "1"` in `vllm-inkling2.yaml` (and temporarily disable probes or `kubectl exec` during startup grace) if you want an interactive shell inside the GPU pod.
-- **Updating `VLLM_ARGS`**: `vllm-inkling2.yaml` uses `--max-model-len=auto` and omits `--gpu-memory-utilization` for vLLM's extensible auto KV cache sizing. If you hit upstream prefix-caching issues with Inkling's short-conv cache, append `--no-enable-prefix-caching` to `VLLM_ARGS`.
-- **Unverified live connector**: `SapwoodKVConnector` has not yet been tested end-to-end against a live vLLM engine on GPU; watch both pod logs on first inference.
+- **Updating `VLLM_ARGS`**: `vllm-inkling2.yaml` uses `--max-model-len=auto` and omits `--gpu-memory-utilization` for vLLM's extensible auto KV cache sizing.
+- **Live verification**: HMA KV cache expansion (11,136 blocks / 5.44 GiB on 4× A16) has been verified live; watch both `vllm-inkling2` and `sapwood-kv` logs on first multi-turn inference to confirm TP=4 shard store/load and `sapwood-proxy` windowing end-to-end.

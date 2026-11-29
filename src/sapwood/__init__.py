@@ -5,6 +5,7 @@ Public API (stable, covered by tests):
 * ``storage``  — BlockStore + SessionIndex (disk, content-addressable, CRC32 + LRU/TTL + GC)
 * ``protocol`` — framed TCP/TLS protocol (KVCacheClient, auth, batch load/exists)
 * ``server``   — CacheServer / CacheService (owns the disk store)
+* ``proxy``    — OpenAI-compatible hysteresis sliding-window + BM25 retrieval proxy
 * ``retrieval``— BlockSelectionPolicy + assemble_window (Jaccard & BM25/IDF)
 * ``valkey_backend`` — optional remote Valkey storage (stdlib-only RESP2 client)
 * ``cacheblend`` — CacheBlend-style selective-recompute planning
@@ -12,7 +13,7 @@ Public API (stable, covered by tests):
 * ``config``   — ServerConfig / ClientConfig
 """
 
-from . import storage, protocol, retrieval, config, connector, server
+from . import storage, protocol, retrieval, config, connector, server, proxy
 from .storage import (
     BlockStore,
     SessionIndex,
@@ -33,6 +34,12 @@ from .protocol import (
     build_server_ssl_context,
 )
 from .server import CacheService, CacheServer
+from .proxy import (
+    ProxyConfig,
+    WindowResult,
+    ConversationWindowManager,
+    SapwoodProxyServer,
+)
 from .retrieval import (
     BlockSelectionPolicy,
     recency_scorer,
@@ -71,6 +78,11 @@ __all__ = [
     "build_server_ssl_context",
     "CacheService",
     "CacheServer",
+    "ProxyConfig",
+    "WindowResult",
+    "ConversationWindowManager",
+    "SapwoodProxyServer",
+    "proxy",
     "BlockSelectionPolicy",
     "recency_scorer",
     "assemble_window",
