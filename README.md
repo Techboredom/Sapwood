@@ -100,21 +100,27 @@ rehydratable into the engine's paged buffer. Confirmed on-by-construction but
 ## Architecture
 
 ```
-            ┌────────────────────── one host ──────────────────────┐
-            │                                                      │
-   node A │  vLLM (Inkling 2 Mini)          node B │ vLLM ...    │
-            │     │                                              │
-            │     ▼                                              │
-            │  SapwoodKVConnector  (thin shim; see vllm_adapter) │
-            │     │                                              │
-            │     ▼  framed TCP/TLS (JSON control + binary)      │
-            │                                                     │
-            │  ┌───────────────────────┐                         │
-            │  │  sapwood-kv-server   │   cache-dir             │
-            │  │  (CacheServer)        │ ───► blocks/ + sessions/│
-            │  └───────────────────────┘     (content-addressed) │
-            │                                                     │
-            └──────────────────────────────────────────────────────┘
+  Client (Zed / OpenAI SDK / curl)
+     │  HTTP/1.1 + SSE (/v1/chat/completions)
+     ▼
+  ┌────────────────────────────────────────────────────────┐
+  │  sapwood-proxy  (optional OpenAI sliding-window proxy) │
+  │  • Hysteresis chunk compaction (preserves KV prefix)   │
+  │  • BM25 retrieval over dropped turns (focused snippet) │
+  │  • Deterministic middle-truncation for giant tool/user │
+  └──────────────────────────┬─────────────────────────────┘
+                             │  HTTP/1.1 (/v1/models, /tokenize, /v1/chat/completions)
+                             ▼
+  ┌────────────────────────────────────────────────────────┐
+  │  vLLM V1 (any model, TP=1..N, standard or HMA hybrid)  │
+  │  └─ SapwoodKVConnector (sapwood.vllm_adapter)          │
+  └──────────────────────────┬─────────────────────────────┘
+                             │  framed TCP/TLS (JSON control + binary KV bytes)
+                             ▼
+  ┌────────────────────────────────────────────────────────┐
+  │  sapwood-kv-server  (disk or Valkey backend)           │
+  │  └─ blocks/ + sessions/  (content-addressed, CRC32)    │
+  └────────────────────────────────────────────────────────┘
 ```
 
 - **Disk store** (`storage.py`) — content-addressed blocks + a per-session
@@ -141,11 +147,21 @@ rehydratable into the engine's paged buffer. Confirmed on-by-construction but
   hot GPU window using pinned anchors + recency + lexical relevance
   (token-overlap **Jaccard** or IDF-weighted **Okapi BM25**, plus a pluggable
   semantic `scorer=` hook).
-- **vLLM connector** (`vllm_adapter.py`) — a `KVConnectorBase_V1`
-  subclass wired against the real vLLM 0.34.0rc1 API (scheduler + worker
-  sides, batch `exists_blocks` / `load_blocks`, TLS/auth config, token-verified
-  prefix matching, and safe tensor page serialization/rehydration).
-  **UNVERIFIED**: never run against a real engine — see the module docstring.
+- **OpenAI sliding-window proxy** (`proxy.py`) — `sapwood-proxy`; 100% stdlib
+  HTTP/1.1 + SSE proxy that auto-discovers `max_model_len` from upstream
+  `/v1/models`, uses `/tokenize` for exact counts, compacts long conversations
+  with prefix-cache-preserving hysteresis (`target_fill_ratio=0.75`),
+  middle-truncates oversized tool outputs / single-unit overflows
+  deterministically, and injects BM25-retrieved dropped turns into the final
+  user message.
+- **vLLM connector** (`vllm_adapter.py`) — a `KVConnectorBase_V1` +
+  `SupportsHMA` subclass wired against the vLLM V1 API (scheduler + worker
+  sides, TP-sharded `:tp<r>of<N>` block IDs, sessionless cumulative SHA-256
+  prefix hashing, heterogeneous multi-group HMA support, batch
+  `exists_blocks` / `load_blocks`, TLS/auth config, and safe tensor page
+  serialization/rehydration). Verified booting with HMA KV cache expansion on
+  4× NVIDIA A16 (`Inkling-2-Mini`, `max_model_len=292736`); end-to-end KV
+  reload accuracy across model families is still being exercised live.
 
 ## Quick start (this repository)
 
@@ -192,6 +208,100 @@ with KVCacheClient("127.0.0.1", 7676) as client:
 
 See `tests/test_protocol.py`, `tests/test_features.py`, and
 `tests/test_security.py` for complete worked examples.
+
+## Plumbing Sapwood into vLLM (any model)
+
+`sapwood-kv` is 100% pure Python stdlib (`dependencies = []`), so installing it
+into an existing vLLM environment or container never touches PyTorch, CUDA, or
+vLLM dependencies.
+
+### Step 1: Start `sapwood-kv-server`
+
+```bash
+# Bare metal / venv
+sapwood-kv-server --host 0.0.0.0 --port 7676 \
+  --cache-dir /data/sapwood-cache \
+  --max-cache-bytes 85899345920 \
+  --block-ttl-seconds 86400 \
+  --auth-token-file /etc/sapwood/token
+
+# Or via container (GHCR)
+docker run -d --name sapwood-kv \
+  -p 7676:7676 \
+  -v sapwood-cache:/data/cache \
+  -v /etc/sapwood:/etc/sapwood:ro \
+  -e SAPWOOD_AUTH_TOKEN_FILE=/etc/sapwood/token \
+  ghcr.io/<owner>/sapwood-server:latest
+```
+
+### Step 2: Install `sapwood-kv` into vLLM and pass `--kv-transfer-config`
+
+Install the wheel (from a GitHub Release or local checkout) into the Python
+environment that runs `vllm` using `--no-deps`:
+
+```bash
+# Existing venv / host
+pip install --no-deps sapwood-kv  # or the .whl URL from GitHub Releases
+
+# Or build a 3-line derived image on top of ANY vllm/vllm-openai tag:
+#   FROM vllm/vllm-openai:latest
+#   RUN uv pip install --system --no-deps <path-or-url-to-sapwood_kv.whl>
+```
+
+Then launch `vllm serve` for **any model** with `SapwoodKVConnector`:
+
+```bash
+export SAPWOOD_AUTH_TOKEN_FILE=/etc/sapwood/token   # optional, matches server
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 --port 8000 \
+  --kv-transfer-config '{
+    "kv_connector": "SapwoodKVConnector",
+    "kv_role": "kv_both",
+    "kv_connector_module_path": "sapwood.vllm_adapter",
+    "kv_connector_extra_config": {
+      "server_host": "127.0.0.1",
+      "server_port": 7676,
+      "timeout": 60.0,
+      "model_id": "meta-llama/Llama-3.1-8B-Instruct",
+      "tls": false
+    }
+  }'
+```
+
+Key notes for `kv_connector_extra_config`:
+- **`model_id`**: namespaces blocks inside `sapwood-kv-server` so one cache server can safely serve multiple different models.
+- **Tensor parallelism (`--tensor-parallel-size N`)**: handled automatically — each worker reads its TP rank from vLLM and stores/loads distinct `:tp<rank>of<N>` shards while the scheduler verifies all shards exist before reusing a prefix.
+- **Hybrid / HMA models** (e.g. sliding-window + full-attention layers like Inkling 2): supported via `SupportsHMA` without disabling vLLM's Hybrid Memory Allocator.
+- **Auth & TLS**: prefer `SAPWOOD_AUTH_TOKEN_FILE` / `SAPWOOD_AUTH_TOKEN` / `SAPWOOD_TLS_CAFILE` env vars (so secrets stay out of `ps` / argv), or pass `auth_token_file` / `tls` / `tls_cafile` in `kv_connector_extra_config`.
+- **Container entrypoint helper**: [`docker/vllm-entrypoint.sh`](docker/vllm-entrypoint.sh) automatically builds `--kv-transfer-config` from `SAPWOOD_SERVER_HOST`, `SAPWOOD_SERVER_PORT`, `SAPWOOD_TLS`, and `MODEL_ID` so you don't have to hand-escape JSON in Kubernetes manifests.
+
+### Step 3 (Optional): Put `sapwood-proxy` in front of vLLM
+
+To let conversations grow past vLLM's `max_model_len` without HTTP 400 errors
+while keeping KV prefix cache hits hot:
+
+```bash
+# Bare metal / venv
+sapwood-proxy \
+  --host 0.0.0.0 --port 8080 \
+  --upstream http://127.0.0.1:8000
+
+# Or reuse the same sapwood-server container image with --entrypoint sapwood-proxy
+docker run -d --name sapwood-proxy \
+  -p 8080:8000 \
+  --entrypoint sapwood-proxy \
+  -e SAPWOOD_PROXY_UPSTREAM=http://vllm:8000 \
+  ghcr.io/<owner>/sapwood-server:latest
+```
+
+Point your OpenAI client (Zed, OpenAI SDK, curl, etc.) at `http://<proxy>:8080/v1`.
+Every `/v1/chat/completions` response includes diagnostic headers:
+`X-Sapwood-Window-Applied`, `X-Sapwood-Messages-Dropped`,
+`X-Sapwood-Retrieved-Turns`, `X-Sapwood-Messages-Truncated`,
+`X-Sapwood-Input-Tokens`, and `X-Sapwood-Context-Limit`.
+
+For a complete 3-workload Kubernetes deployment (`sapwood-proxy` + `vllm-inkling2` + `sapwood-kv`), see [`deploy/k8s/README.md`](deploy/k8s/README.md).
 
 ## Security (TLS, mTLS, and token auth)
 
@@ -272,18 +382,13 @@ docker run -d --name sapwood-kv \
     sapwood-kv:latest
 ```
 
-### Forgejo CI container build
+### CI & Releases (Forgejo local + GitHub distribution)
 
-`.forgejo/workflows/build-container.yml` runs `pytest` and builds/pushes the
-image via Docker Buildx to `ctr.int.techboredom.com:8443/sapwood/sapwood-server`:
-
-- **Push to `main`**: tags `<pyproject-version>-<short-sha>` and `latest`.
-- **Git tags** (`v*` or `0.1.0`): strips any leading `v` (e.g. `v0.1.0` -> `0.1.0`), and also updates `latest` for non-prerelease tags.
-- **Pull requests**: runs tests and builds the image without pushing.
-- **Manual trigger (`workflow_dispatch`)**: supports an optional `build_version` tag override.
-
-Configure `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` as Forgejo Actions
-secrets on the repo/org before running.
+- **GitHub Actions (`.github/workflows/`)** — public distribution:
+  - `ci.yml`: runs `pytest` across Python 3.10/3.12/3.13, validates `docker/vllm-entrypoint.sh` & package builds, and smoke-tests both `sapwood-kv-server` and `sapwood-proxy` inside the built container.
+  - `release.yml`: on `v*` / `[0-9]*.*` tags (or manual `workflow_dispatch`), builds `.whl`/`.tar.gz`/`SHA256SUMS.txt`, pushes multi-arch (`linux/amd64`, `linux/arm64`) `ghcr.io/<owner>/sapwood-server`, and creates a GitHub Release with all assets attached.
+- **Forgejo Actions (`.forgejo/workflows/`)** — local cluster builds:
+  - `build-container.yml` & `build-vllm-inkling2.yml`: push `sapwood-server` and `sapwood-vllm-inkling2` to the internal registry on `main` (path-filtered) and on tag pushes via `release-tags.yml`. Forgejo ignores `.github/workflows/` automatically whenever `.forgejo/workflows/` exists.
 
 ## Storage backends
 
@@ -473,7 +578,7 @@ model; this layer stays model-free and fully testable.
 python3 -m pytest -q
 ```
 
-144 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
+172 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
 protocol & batch verbs over real sockets, TLS/mTLS & token auth, CLI
 healthcheck/SIGTERM, server end-to-end, retrieval & BM25, CacheBlend planning,
 Valkey backend/RESP2, regression suite, and non-tensor adapter tests). An
@@ -508,6 +613,13 @@ additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
 | `relevance_weight` / `recency_weight` | `config.ClientConfig` | lexical relevance vs. recency weights (defaults `1.0` / `0.25`) |
 | `recompute_fraction` | `config.ClientConfig` | CacheBlend selective-recompute budget (default `0.15`) |
 | `auth_token` / `tls*` | `config.ClientConfig` / `KVCacheClient` | client bearer token and TLS/mTLS transport settings |
+| `--upstream` / `SAPWOOD_PROXY_UPSTREAM` | `sapwood-proxy` | upstream vLLM base URL (default `http://vllm-inkling2:8000`) |
+| `--max-context-tokens` / `SAPWOOD_PROXY_MAX_CONTEXT_TOKENS` | `sapwood-proxy` | override model context limit (`0` = auto-discover from `/v1/models`) |
+| `--reserve-output-tokens` / `SAPWOOD_PROXY_RESERVE_OUTPUT_TOKENS` | `sapwood-proxy` | output token headroom reserved below context limit (default `8192`) |
+| `--target-fill-ratio` / `SAPWOOD_PROXY_TARGET_FILL_RATIO` | `sapwood-proxy` | hysteresis low-water fill ratio after compaction (default `0.75`) |
+| `--rag-top-k` / `SAPWOOD_PROXY_RAG_TOP_K` | `sapwood-proxy` | max dropped turns retrieved via BM25 into final user turn (default `4`, `0` disables) |
+| `--max-tool-output-ratio` / `SAPWOOD_PROXY_MAX_TOOL_OUTPUT_RATIO` | `sapwood-proxy` | deterministic per-tool-message middle-truncation cap as fraction of input budget (default `0.35`) |
+| `--no-middle-truncation` / `SAPWOOD_PROXY_MIDDLE_TRUNCATION` | `sapwood-proxy` | disable middle-truncation of oversized individual messages (default enabled) |
 
 ## Project layout
 
@@ -529,6 +641,7 @@ sapwood/
 │   ├── storage.py            # content-addressed BlockStore, SessionIndex, CRC32, LRU/TTL eviction, orphan GC
 │   ├── protocol.py           # framed TCP/TLS protocol (KVCacheClient, auth, single + batch verbs)
 │   ├── server.py             # CacheService + CacheServer (TLS/auth/SIGTERM) + CLI entry
+│   ├── proxy.py              # OpenAI hysteresis sliding-window + BM25 + middle-truncation proxy
 │   ├── retrieval.py          # BlockSelectionPolicy, Jaccard & Okapi BM25/IDF window assembly
 │   ├── cacheblend.py         # selective-recompute planning (CacheBlend-style)
 │   ├── valkey_backend.py     # remote Valkey storage (SWB2 binary framing + EX TTL)
