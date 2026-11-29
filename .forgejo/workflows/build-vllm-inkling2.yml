@@ -4,12 +4,23 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
-      - "[0-9]*.*"
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "Dockerfile.vllm-inkling2"
+      - "docker/vllm-entrypoint.sh"
+      - ".dockerignore"
+      - ".forgejo/workflows/build-vllm-inkling2.yml"
   pull_request:
     branches:
       - main
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "Dockerfile.vllm-inkling2"
+      - "docker/vllm-entrypoint.sh"
+      - ".dockerignore"
+      - ".forgejo/workflows/build-vllm-inkling2.yml"
   workflow_dispatch:
     inputs:
       build_version:
@@ -20,6 +31,7 @@ on:
         description: "Base vLLM image (defaults to vllm/vllm-openai:nightly)"
         required: false
         default: "vllm/vllm-openai:nightly"
+  workflow_call:
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443

@@ -1,0 +1,150 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sapwood-cache-pvc
+  namespace: sapwood
+  labels:
+    app.kubernetes.io/name: sapwood-kv
+    app.kubernetes.io/part-of: sapwood
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rbd-nvme-retain
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sapwood-kv
+  namespace: sapwood
+  labels:
+    app.kubernetes.io/name: sapwood-kv
+    app.kubernetes.io/component: kv-cache-server
+    app.kubernetes.io/part-of: sapwood
+spec:
+  replicas: 1
+  # Single-owner disk store + ReadWriteOnce PVC requires Recreate
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sapwood-kv
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sapwood-kv
+        app.kubernetes.io/component: kv-cache-server
+        app.kubernetes.io/part-of: sapwood
+    spec:
+      imagePullSecrets:
+        - name: regcred-sapwood
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: sapwood-kv
+          image: ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest
+          imagePullPolicy: Always
+          ports:
+            - name: kv
+              containerPort: 7676
+              protocol: TCP
+          env:
+            - name: SAPWOOD_HOST
+              value: "0.0.0.0"
+            - name: SAPWOOD_PORT
+              value: "7676"
+            - name: SAPWOOD_CACHE_DIR
+              value: "/data/cache"
+            - name: SAPWOOD_BACKEND
+              value: "disk"
+            # 80 GiB LRU quota inside the 100 GiB PVC to leave headroom
+            - name: SAPWOOD_MAX_CACHE_BYTES
+              value: "85899345920"
+            # 24h block TTL (seconds)
+            - name: SAPWOOD_BLOCK_TTL_SECONDS
+              value: "86400"
+            - name: SAPWOOD_AUTH_TOKEN_FILE
+              value: "/etc/sapwood/token"
+            - name: SAPWOOD_LOG_LEVEL
+              value: "INFO"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          startupProbe:
+            exec:
+              command: ["sapwood-kv-server", "--healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            exec:
+              command: ["sapwood-kv-server", "--healthcheck"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["sapwood-kv-server", "--healthcheck"]
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: cache
+              mountPath: /data/cache
+            - name: auth-token
+              mountPath: /etc/sapwood
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cache
+          persistentVolumeClaim:
+            claimName: sapwood-cache-pvc
+        - name: auth-token
+          secret:
+            secretName: sapwood-auth
+            # 0440 so UID 10001 can read via fsGroup 10001
+            defaultMode: 0440
+            items:
+              - key: token
+                path: token
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sapwood-kv
+  namespace: sapwood
+  labels:
+    app.kubernetes.io/name: sapwood-kv
+    app.kubernetes.io/component: kv-cache-server
+    app.kubernetes.io/part-of: sapwood
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: sapwood-kv
+  ports:
+    - name: kv
+      port: 7676
+      targetPort: kv
+      protocol: TCP

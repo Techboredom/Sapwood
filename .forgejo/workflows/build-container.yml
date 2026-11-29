@@ -4,18 +4,30 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
-      - "[0-9]*.*"
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".forgejo/workflows/build-container.yml"
   pull_request:
     branches:
       - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".forgejo/workflows/build-container.yml"
   workflow_dispatch:
     inputs:
       build_version:
         description: "Optional explicit image tag override (defaults to <pyproject-version>-<short-sha>)"
         required: false
         default: ""
+  workflow_call:
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443

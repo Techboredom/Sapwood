@@ -1,0 +1,16 @@
+name: Release Tagged Containers
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*.*"
+
+jobs:
+  sapwood-server:
+    uses: ./.forgejo/workflows/build-container.yml
+    secrets: inherit
+
+  vllm-inkling2:
+    uses: ./.forgejo/workflows/build-vllm-inkling2.yml
+    secrets: inherit
