@@ -1,0 +1,257 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/publish (defaults to v<pyproject.toml version>)"
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as prerelease (auto-detected if tag contains '-')"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    name: Run test suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dev dependencies and run pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pytest -q
+          bash -n docker/vllm-entrypoint.sh
+
+  meta:
+    name: Resolve release metadata
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      image_name: ${{ steps.resolve.outputs.image_name }}
+      image_tags: ${{ steps.resolve.outputs.image_tags }}
+      created: ${{ steps.resolve.outputs.created }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release tag, version, and GHCR image tags
+        id: resolve
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+
+          PYPROJECT_VERSION="$(python3 -c 'import pathlib, re; m = re.search(r"^version\s*=\s*\"([^\"]+)\"", pathlib.Path("pyproject.toml").read_text(encoding="utf-8"), re.M); assert m, "version not found"; print(m.group(1))')"
+
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            RAW_TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+          else
+            RAW_TAG="v${PYPROJECT_VERSION}"
+          fi
+
+          VERSION="${RAW_TAG#v}"
+          if [[ "$VERSION" != "$PYPROJECT_VERSION" ]]; then
+            echo "::warning::Release tag version ($VERSION) differs from pyproject.toml version ($PYPROJECT_VERSION)"
+          fi
+
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          OWNER_LOWER="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/sapwood-server"
+
+          TAGS=("${IMAGE_NAME}:${VERSION}")
+          if [[ "$IS_PRERELEASE" == "false" ]]; then
+            if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+              TAGS+=("${IMAGE_NAME}:${BASH_REMATCH[1]}")
+            fi
+            TAGS+=("${IMAGE_NAME}:latest")
+          fi
+
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          {
+            echo "image_tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved tag=${RAW_TAG} version=${VERSION} prerelease=${IS_PRERELEASE}"
+          printf 'GHCR tags:\n'
+          printf '  - %s\n' "${TAGS[@]}"
+
+  build-python:
+    name: Build Python wheel & sdist
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel, sdist, and SHA256SUMS
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+          (
+            cd dist
+            sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-ghcr:
+    name: Publish sapwood-server to GHCR
+    needs: meta
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch sapwood-server image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ needs.meta.outputs.image_tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          labels: |
+            org.opencontainers.image.title=sapwood-server
+            org.opencontainers.image.description=Network-based disk/Valkey KV cache server and sliding-window OpenAI proxy for vLLM
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.meta.outputs.created }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+
+  github-release:
+    name: Create GitHub Release
+    needs: [meta, build-python, publish-ghcr]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.meta.outputs.version }}
+          IS_PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          IMAGE_NAME: ${{ needs.meta.outputs.image_name }}
+          IMAGE_DIGEST: ${{ needs.publish-ghcr.outputs.digest }}
+          TARGET_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          WHEEL_FILE="$(basename dist/*.whl)"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ### Container Image (GHCR)
+
+          Multi-arch (\`linux/amd64\`, \`linux/arm64\`) image containing both \`sapwood-kv-server\` and \`sapwood-proxy\`:
+
+          \`\`\`bash
+          docker pull ${IMAGE_NAME}:${RELEASE_VERSION}
+          # Digest: ${IMAGE_NAME}@${IMAGE_DIGEST}
+          \`\`\`
+
+          ### Python Package
+
+          \`\`\`bash
+          pip install "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${WHEEL_FILE}"
+          \`\`\`
+
+          Verify downloads with \`sha256sum -c SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            ARGS=(
+              "$RELEASE_TAG"
+              dist/*
+              --title "$RELEASE_TAG"
+              --generate-notes
+              --notes-file "$NOTES_FILE"
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              ARGS+=(--target "$TARGET_SHA")
+            else
+              ARGS+=(--verify-tag)
+            fi
+            gh release create "${ARGS[@]}"
+          fi
