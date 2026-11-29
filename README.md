@@ -10,92 +10,68 @@ Built from scratch on vLLM's native KV-connector API.
 
 ## Goal
 
-> Extend context on a single model and enable sessions to be resumed without
-> having to re-compute all the context.
+> Extend practical session length on a single model and enable sessions to be
+> resumed without having to re-compute all the context.
 
-Two halves, honestly weighted:
+Two halves, working together:
 
-1. **Session resume** (the core, fully working). A session's KV blocks are
-   written to a disk store that lives behind a network protocol. On resume,
-   the stored blocks are loaded back — only the blocks the policy selects and
-   that are missing need recompute — instead of re-running the entire
-   long prefill.
-2. **Long / RAG-style context under limited VRAM** (the design intent,
-   realized at the block level). The whole conversation lives on disk; only the
-   hot window — pinned anchors + the most relevant blocks selected each turn —
-   is loaded into GPU memory. Concurrent conversations therefore don't all
-   need to be resident in VRAM. This is retrieval-augmented at the block level,
-   not a literal extension of the model's positional context window — see
-   "What this is not".
+1. **Networked KV cache & session resume** (`sapwood-kv-server` +
+   `SapwoodKVConnector`). KV cache blocks (sharded per tensor-parallel rank) are
+   stored in a content-addressed disk or Valkey store behind a framed TCP/TLS
+   protocol so prefixes can be reloaded without re-running full prefill.
+2. **Long conversations past `max_model_len`** (`sapwood-proxy`). An optional
+   OpenAI-compatible proxy that keeps multi-turn sessions running indefinitely
+   past vLLM's `max_model_len` via prefix-cache-friendly hysteresis compaction,
+   BM25 retrieval of omitted turns, and deterministic middle-truncation for
+   oversized tool outputs or single-turn pastes.
 
 ## What this is not
 
-- **Not a literal extension of the model's max context window.** Going past a
-  model's built-in limit (e.g. 128k) needs RoPE scaling, sliding-window
-  attention or retrieval-augmented context — a separate, harder track. Here,
-  a long conversation fits *within* the window while only the hot blocks are
-  GPU-resident; beyond that you'd add a retrieval policy and a window-size
-  budget explicitly.
-- **Not a session-fork or branching store.** Sessions are append-only here.
-- **Not yet verified end-to-end against vLLM.** Until the
-  `docs/CONTAINER-RUNBOOK.md` checklist is green, the adapter is a
-  best-effort, single-step, synchronous bridge — not a production offloading
-  implementation. The runnable pieces are
-  storage, protocol, server, and the resume manager (all covered by tests).
-  The vLLM connector subclass (`src/sapwood/vllm_adapter.py`) is wired
-  against the real vLLM 0.34.0rc1 `KVConnectorBase_V1` API — scheduler-side
-  store/load planning and a worker-side page-serialization/rehydration path —
-  with the store/load round-trip covered by tests. It has been run **only**
-  against that mocked harness, not against a real engine or the actual model.
-  Do not claim it works until it has been exercised in the target container.
-- **Valkey backend is not verified against a live server.** The backend
-  logic and the stdlib RESP2 framing are covered by tests (in-process fake /
-  socketpair), but no `valkey-server` was run here — run one for a real deploy.
+- **Not a literal extension of a single forward pass's attention window.** Any
+  individual vLLM inference call still attends to at most `max_model_len`
+  tokens (no RoPE scaling or attention modification). Instead, `sapwood-proxy`
+  keeps long multi-turn conversations within `max_model_len` using hysteresis
+  sliding-window compaction, BM25 retrieval over omitted turns, and
+  middle-truncation of oversized single messages.
+- **Not a session-fork or branching store.** Session indexes are append-only
+  (though content-addressed prefix blocks naturally deduplicate shared prefixes
+  on disk).
+- **Synchronous KV connector (`load_async=False`) with partial live GPU
+  coverage.** Live runs on 4× NVIDIA A16 (`vllm/vllm-openai:nightly` +
+  `thinkingmachines/Inkling-2-Mini`) have verified `SapwoodKVConnector` booting
+  with `SupportsHMA` (11,136 blocks / 5.44 GiB, `max_model_len=292,736`) and
+  live `sapwood-proxy` window compaction on multi-turn agent traffic.
+  However, `SapwoodKVConnector` currently loads blocks synchronously, and
+  formal cross-restart KV-reload numerical-equivalence / latency benchmarks
+  across other model families (Llama, Qwen, DeepSeek, etc.) have not yet been
+  run.
+- **Valkey backend is not verified against a live server.** The backend logic
+  and stdlib RESP2 framing are covered by tests (in-process fake / socketpair),
+  but no live `valkey-server` has been benchmarked here.
 
-## Target model: Inkling 2 Mini
+## Reference deployment: Inkling 2 Mini (works with any vLLM V1 model)
 
-The intended target is **Inkling 2 Mini** served by vLLM (see
-[model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)). Verified
-architecture facts (from the model card's `config.json`):
+Sapwood operates at the **block level** (raw paged KV tensors + deterministic
+cumulative prefix hashes + `:tp<r>of<N>` rank sharding) and works with any
+vLLM V1 model (standard MHA/GQA, MLA, or hybrid-attention HMA models).
 
-- **Hybrid attention**: 20 sliding-window (local) layers with `sliding_window_size=1024`
-  (`local_layer_ids` = 0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22) and
-  4 global layers (5, 11, 17, 23) with no window (full 1M context).
-- **Short convolution**: each layer owns a short-conv state (`sconv_kernel_size=4`)
-  registered in vLLM as an ordinary `SlidingWindowSpec` KV cache — nothing
-  special to special-case in the disk cache; it is stored as an ordinary
-  KV-cache layer.
-- **Sparse MoE**: `n_routed_experts=128`, `num_experts_per_tok=8` — per-token routing;
-  irrelevant to block-level KV storage. The disk cache stores KV bytes, not
-  expert indices.
-- **GQA**: `num_attention_heads=24`, `num_key_value_heads=8`, `head_dim=128`.
-- **Looped core**: `loop_config = {core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=false}`.
-  The checkpoint (`thinkingmachines/Inkling-2-Mini`, `model_type: inkling2_loop`)
-  is a *looped transformer*: the middle 12 layers run 3 passes with shared
-  weights, giving **48 layer applications** per token from 24 layers of weights.
-  **vLLM 0.34.0rc1 has no loop implementation** — `vllm/models/inkling/` iterates
-  `num_hidden_layers` (24) once, and the `inkling2_loop` architecture is **not
-  in vLLM's registry** (no file in the repo matches `inkling2`). The checkpoint
-  falls back to vLLM's transformers backend, whose reference implementation
-  (`transformers/models/inkling2_loop`) runs the looped core once per pass with
-  **deep-copied per-pass KV cache layers** (24 + 2×12 = 48 cache entries). The
-  KV-cache layer layout the adapter stores is therefore **unverified in vLLM**
-  — see `docs/looped-architecture.md` for the full analysis and
-  `docs/CONTAINER-RUNBOOK.md` §0 for the decision gate before this checkpoint is
-  presented as supported.
+Our primary live reference deployment runs **Inkling 2 Mini**
+([model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)) on
+4× NVIDIA A16 GPUs using `vllm/vllm-openai:nightly` (which natively supports
+Inkling 2's hybrid attention, short-conv states, looped core, and extensible
+auto KV cache sizing):
 
-The KV cache here operates at the **block level** (raw page bytes + a stable
-logical id). It is architecture-agnostic and stores one bundle per logical
-block (one page per registered layer), so a single block is directly
-rehydratable into the engine's paged buffer. Confirmed on-by-construction but
-**not yet run end-to-end**:
-
-- the exact `--kv-transfer-config` / connector entry point (verified for
-  vLLM **0.34.0rc1** — see `src/sapwood/vllm_adapter.py` docstring),
-- the block size in tokens vLLM uses (`config.block_size`; read from
-  `kv_cache_config.kv_cache_groups[*].kv_cache_spec.block_size`),
-- the looped-core KV semantics (not implemented in vLLM — see
-  `docs/looped-architecture.md`).
+- **Hybrid attention (HMA)**: 20 sliding-window local layers + 4 full-attention
+  global layers + short-conv state layers. Because `SapwoodKVConnector`
+  subclasses vLLM's `SupportsHMA` and inspects registered KV cache groups
+  dynamically, vLLM keeps HMA enabled — verified live at **11,136 KV blocks
+  (5.44 GiB)** and **`max_model_len=292,736`** on 4× A16 (vs. 108 blocks /
+  6,911 tokens when HMA is disabled).
+- **Sparse MoE**: `n_routed_experts=128`, `num_experts_per_tok=8` — per-token
+  routing; irrelevant to block-level KV storage.
+- *(Historical note: `docs/looped-architecture.md` documents the earlier
+  vLLM 0.34.0rc1 analysis before native Inkling 2 support landed in
+  `vllm/vllm-openai:nightly`.)*
 
 ## Architecture
 
@@ -636,73 +612,77 @@ additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
 
 ```
 sapwood/
-├── .forgejo/
-│   └── workflows/
-│       └── build-container.yml # Forgejo CI: pytest + Buildx build/push to internal registry
-├── Dockerfile                # multi-stage, non-root container image for sapwood-kv-server & sapwood-proxy
-├── Dockerfile.vllm           # generic model-free vLLM + SapwoodKVConnector sample Dockerfile
-├── .dockerignore             # excludes venv, tests, git, caches from image context
-├── pyproject.toml            # package metadata (src layout), console script
+├── .forgejo/workflows/       # Local Forgejo CI: container builds & Forgejo Releases
+├── .github/workflows/        # GitHub Actions CI (pytest + container smoke) & GHCR/GitHub Releases
+├── deploy/k8s/               # Kubernetes manifests (sapwood-proxy + vllm-inkling2 + sapwood-kv)
+├── docker/
+│   └── vllm-entrypoint.sh    # Auto-injects --kv-transfer-config for any vLLM model
+├── Dockerfile                # Multi-stage, non-root image for sapwood-kv-server & sapwood-proxy
+├── Dockerfile.vllm           # Generic, model-free vLLM + SapwoodKVConnector sample Dockerfile
+├── Dockerfile.vllm-inkling2  # Reference vLLM nightly image configured for Inkling 2 Mini
+├── .dockerignore             # Excludes venv, tests, git, deploy, caches from image context
+├── pyproject.toml            # Package metadata (src layout), console scripts
 ├── LICENSE                   # MIT
 ├── README.md
 ├── docs/
-│   ├── CONTAINER-RUNBOOK.md  # target container verification checklist
-│   └── looped-architecture.md# Inkling 2 Mini looped-core analysis
+│   ├── CONTAINER-RUNBOOK.md  # Target container verification checklist
+│   └── looped-architecture.md# Historical Inkling 2 Mini looped-core analysis
 ├── src/sapwood/
-│   ├── __init__.py           # public API
-│   ├── storage.py            # content-addressed BlockStore, SessionIndex, CRC32, LRU/TTL eviction, orphan GC
-│   ├── protocol.py           # framed TCP/TLS protocol (KVCacheClient, auth, single + batch verbs)
+│   ├── __init__.py           # Public API
+│   ├── storage.py            # Content-addressed BlockStore, SessionIndex, CRC32, LRU/TTL eviction, orphan GC
+│   ├── protocol.py           # Framed TCP/TLS protocol (KVCacheClient, auth, single + batch verbs)
 │   ├── server.py             # CacheService + CacheServer (TLS/auth/SIGTERM) + CLI entry
 │   ├── proxy.py              # OpenAI hysteresis sliding-window + BM25 + middle-truncation proxy
 │   ├── retrieval.py          # BlockSelectionPolicy, Jaccard & Okapi BM25/IDF window assembly
-│   ├── cacheblend.py         # selective-recompute planning (CacheBlend-style)
-│   ├── valkey_backend.py     # remote Valkey storage (SWB2 binary framing + EX TTL)
-│   ├── valkey_client.py      # minimal thread-safe stdlib RESP2 client (with SCAN)
+│   ├── cacheblend.py         # Selective-recompute planning (CacheBlend-style)
+│   ├── valkey_backend.py     # Remote Valkey storage (SWB2 binary framing + EX TTL)
+│   ├── valkey_client.py      # Minimal thread-safe stdlib RESP2 client (with SCAN)
 │   ├── connector.py          # KVResumeManager (batch resume/store/lifecycle)
 │   ├── config.py             # ServerConfig / ClientConfig (with validation)
-│   └── vllm_adapter.py       # vLLM shim (UNVERIFIED, see file docstring)
+│   └── vllm_adapter.py       # vLLM V1 KVConnectorBase_V1 + SupportsHMA + TP-sharded adapter
 └── tests/
-    ├── test_storage.py       # store + session index
-    ├── test_protocol.py      # framing + real-socket end-to-end
-    ├── test_retrieval.py     # block selection policy
-    ├── test_assembly.py      # window assembly + lexical scoring
-    ├── test_cacheblend.py    # selective-recompute planning
+    ├── test_storage.py       # Store + session index
+    ├── test_protocol.py      # Framing + real-socket end-to-end
+    ├── test_retrieval.py     # Block selection policy
+    ├── test_assembly.py      # Window assembly + lexical scoring
+    ├── test_cacheblend.py    # Selective-recompute planning
     ├── test_valkey.py        # Valkey backend + RESP2 framing
     ├── test_adapter.py       # vLLM connector unit/harness tests
-    ├── test_regressions.py   # concurrency, validation, protocol & adapter regressions
-    ├── test_features.py      # batch verbs, CRC32, orphan GC, LRU/TTL eviction, BM25
+    ├── test_hma_tp.py        # Heterogeneous HMA multi-group + TP sharding + prefix hash tests
+    ├── test_proxy.py         # Sliding window, BM25 retrieval, middle-truncation, SSE & CLI tests
+    ├── test_regressions.py   # Concurrency, validation, protocol & adapter regressions
+    ├── test_features.py      # Batch verbs, CRC32, orphan GC, LRU/TTL eviction, BM25
     └── test_security.py      # TLS, mTLS, token auth, CLI healthcheck & SIGTERM
 ```
 
 ## On going beyond the max context window
 
-If you want a conversation *longer* than the model's native window, that
-requires a different approach than a disk KV cache: sliding-window, RoPE
-scaling, or a retrieval layer that chooses a window of relevant blocks.
-`BlockSelectionPolicy.scorer` is the hook for plugging a semantic selector in;
-the disk store and resume path are unaffected. For the *quality recovery*
-side of reusing a window with gaps, the CacheBlend-style layer in
-`cacheblend.py` (see above) is the hook — it is a planning layer; the
-engine (vLLM) does the actual recompute, ideally with a model-supplied
-`staleness_fn`.
+For multi-turn conversations that grow longer than vLLM's `max_model_len`,
+run **`sapwood-proxy`** in front of vLLM: it drops older turns in coarse
+hysteresis chunks (keeping the KV prefix cache hot across turns), middle-truncates
+oversized tool outputs and emergency single-unit overflows, and uses BM25
+focused-snippet retrieval to inject relevant omitted turns into the latest user
+message.
+
+At the block-selection layer, `BlockSelectionPolicy.scorer` remains the hook
+for plugging a semantic (embedding-based) scorer into `assemble_window`, and
+`cacheblend.py` provides the planning hook for selective recompute when reusing
+non-contiguous blocks.
 
 ## Roadmap / open questions
 
-1. ~~Wire `vllm_adapter.py`~~ — done against vLLM 0.34.0rc1 (scheduler/
-   worker sides, store/load paths, batch verbs, TLS/auth). Still
-   **unverified** — needs an actual engine run against the Inkling 2 Mini
-   model in the target container (see `docs/CONTAINER-RUNBOOK.md` for the
-   runbook, with the looped-model mismatch flagged as the first gate).
-2. Plug a real semantic relevance scorer into the assembly path (`scorer=`
-   argument to `assemble_window` / `BlockSelectionPolicy.scorer`) — the
-   built-in scorers (`jaccard` and `bm25`) are lexical only.
-3. Verify the page serializer / rehydration layout in `vllm_adapter.py`
-   against a real vLLM engine and target model tensors.
-4. Multi-process / multi-owner safety for the disk store (today: single
-   server owns it; use `--backend valkey` for shared access across nodes).
-5. Branching/forking sessions (~~TTL/LRU eviction, orphan GC, and TLS/auth~~
-   are now implemented).
-6. System-prompt/anchor pinning via stable ids (currently by block id).
+1. ~~Wire `vllm_adapter.py` with `SupportsHMA`, TP sharding, and `sapwood-proxy`~~ —
+   done and running live on 4× A16 (`Inkling-2-Mini`, `max_model_len=292,736`).
+2. Benchmark cross-restart KV reload latency and numerical equivalence across
+   additional model families (Llama, Qwen, DeepSeek) and evaluate async loading
+   (`load_async=True`).
+3. Verify the Valkey backend end-to-end against a live `valkey-server`.
+4. Plug an optional semantic relevance scorer into `BlockSelectionPolicy.scorer`
+   (built-in scorers are lexical `jaccard` and `bm25`).
+5. Multi-process / multi-owner safety for the disk store (today: single server
+   owns the disk directory; use `--backend valkey` for shared multi-node access).
+6. Branching/forking sessions (TTL/LRU eviction, orphan GC, and TLS/auth are
+   already implemented).
 
 ## License
 
