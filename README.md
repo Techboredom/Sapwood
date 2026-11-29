@@ -275,7 +275,7 @@ docker run -d --name sapwood-kv \
 ### Forgejo CI container build
 
 `.forgejo/workflows/build-container.yml` runs `pytest` and builds/pushes the
-image via Docker Buildx to `ctr.int.techboredom.com:8444/sapwood/sapwood-server`:
+image via Docker Buildx to `ctr.int.techboredom.com:8443/sapwood/sapwood-server`:
 
 - **Push to `main`**: tags `<pyproject-version>-<short-sha>` and `latest`.
 - **Git tags** (`v*` or `0.1.0`): strips any leading `v` (e.g. `v0.1.0` -> `0.1.0`), and also updates `latest` for non-prerelease tags.

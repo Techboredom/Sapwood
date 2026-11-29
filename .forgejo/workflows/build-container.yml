@@ -18,8 +18,8 @@ on:
         default: ""
 
 env:
-  REGISTRY: ctr.int.techboredom.com:8444
-  IMAGE_NAME: ctr.int.techboredom.com:8444/sapwood/sapwood-server
+  REGISTRY: ctr.int.techboredom.com:8443
+  IMAGE_NAME: ctr.int.techboredom.com:8443/sapwood/sapwood-server
 
 jobs:
   test:
@@ -95,7 +95,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
         with:
           # Use the host Docker daemon driver so Buildx inherits any internal
-          # CA certificates / registry configuration for ctr.int.techboredom.com:8444.
+          # CA certificates / registry configuration for ctr.int.techboredom.com:8443.
           driver: docker
 
       - name: Log in to container registry
