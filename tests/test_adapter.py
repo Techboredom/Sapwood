@@ -6,6 +6,9 @@ with mocked vLLM objects (vllm_config, kv_cache_config, blocks) so no GPU or
 vLLM install is required.
 """
 
+import abc
+import importlib
+import sys
 import threading
 import types
 
@@ -349,3 +352,233 @@ def test_group_blocks_and_ordinal_in_group():
     assert _ordinal_in_group(blocks, 0, FakeBlock(12)) is None
     flat = _all_groups_blocks(blocks)
     assert len(flat) == 2
+
+
+# -- HMA (Hybrid Memory Allocator) multi-group support -----------------------
+
+class FakeHMAKVCacheConfig:
+    """Stand-in for a hybrid KVCacheConfig with heterogeneous block sizes."""
+
+    def __init__(self, group_specs):
+        self.kv_cache_groups = [
+            types.SimpleNamespace(
+                kv_cache_spec=types.SimpleNamespace(block_size=bs),
+                layer_names=layers,
+            )
+            for bs, layers in group_specs
+        ]
+
+
+class FakeHMABlocks:
+    """Stand-in for KVCacheBlocks across multiple KV cache groups."""
+
+    def __init__(self, *group_lists):
+        self.blocks = tuple(list(g) for g in group_lists)
+
+
+def test_hma_heterogeneous_groups_store_match_and_load(tmp_path):
+    server, _ = _start_server(tmp_path)
+    try:
+        server_config = {
+            "host": "127.0.0.1",
+            "port": server.port,
+            "timeout": 10.0,
+            "model_id": MODEL,
+            "kind": "kv",
+        }
+        kv_cfg = FakeHMAKVCacheConfig([
+            (16, ["layer.global.0"]),
+            (32, ["layer.local.0", "layer.sconv.0"]),
+        ])
+        sched = SapwoodScheduler(FakeConfig(server.port), kv_cfg, server_config)
+        assert sched._has_heterogeneous_groups() is True
+
+        req = _fake_request(req_id="hma-1")
+        req.prompt_token_ids = list(range(64))
+        sid = sched._ensure_session(req)
+
+        # Group 0 has 3 blocks (48 tokens); Group 1 has 1 block (32 tokens)
+        blocks_t1 = FakeHMABlocks(
+            [FakeBlock(1, "g0-0"), FakeBlock(2, "g0-1"), FakeBlock(3, "g0-2")],
+            [FakeBlock(10, "g1-0")],
+        )
+        sched.update_state_after_alloc(req, blocks_t1, num_external_tokens=0)
+        meta = sched.build_connector_meta(types.SimpleNamespace())
+        assert len(meta.store_plan) == 4
+        assert [p.kind for p in meta.store_plan] == ["kv:g0", "kv:g0", "kv:g0", "kv:g1"]
+        assert [p.start_pos for p in meta.store_plan] == [0, 16, 32, 0]
+        assert [p.gpu_block_ids for p in meta.store_plan] == [{0: 1}, {0: 2}, {0: 3}, {1: 10}]
+
+        # Persist those blocks to the real server (simulating worker wait_for_save)
+        for p in meta.store_plan:
+            sched._client.store_block(
+                block_id=p.logical_block_id,
+                model_id=MODEL,
+                start_pos=p.start_pos,
+                kind=p.kind,
+                token_hash=p.token_hash,
+                token_count=p.token_count,
+                session_id=sid,
+                payload=b"kv-bytes",
+                tokens=p.tokens,
+            )
+
+        # Resume: min(48, 32) = 32, aligned to lcm(16, 32) = 32
+        req2 = _fake_request(req_id="hma-2")
+        req2.kv_transfer_params = {"session_id": sid}
+        req2.prompt_token_ids = list(range(64))
+        matched, is_async = sched.get_num_new_matched_tokens(req2, 0)
+        assert matched == 32
+        assert is_async is False
+
+        # Allocate blocks for 64 tokens: first 32 loaded (g0 ord 0,1 + g1 ord 0),
+        # remaining blocks (g0 ord 2,3 + g1 ord 1) scheduled for store only
+        blocks_t2 = FakeHMABlocks(
+            [FakeBlock(11, "g0-0"), FakeBlock(12, "g0-1"), FakeBlock(13, "g0-2"), FakeBlock(14, "g0-3")],
+            [FakeBlock(20, "g1-0"), FakeBlock(21, "g1-1")],
+        )
+        sched.update_state_after_alloc(req2, blocks_t2, num_external_tokens=32)
+        meta2 = sched.build_connector_meta(types.SimpleNamespace())
+        assert len(meta2.load_plan) == 3  # g0[0], g0[1], g1[0]
+        assert [(p.gpu_block_ids, p.start_pos) for p in meta2.load_plan] == [
+            ({0: 11}, 0),
+            ({0: 12}, 16),
+            ({1: 20}, 0),
+        ]
+        # Loaded blocks must not be re-stored
+        assert [(p.kind, p.start_pos) for p in meta2.store_plan] == [
+            ("kv:g0", 32),
+            ("kv:g0", 48),
+            ("kv:g1", 32),
+        ]
+    finally:
+        _stop_server(server)
+
+
+def test_hma_missing_group_returns_zero_match(tmp_path):
+    server, _ = _start_server(tmp_path)
+    try:
+        server_config = {
+            "host": "127.0.0.1",
+            "port": server.port,
+            "timeout": 10.0,
+            "model_id": MODEL,
+            "kind": "kv",
+        }
+        kv_cfg = FakeHMAKVCacheConfig([(16, ["layer.0"]), (32, ["layer.1"])])
+        sched = SapwoodScheduler(FakeConfig(server.port), kv_cfg, server_config)
+        req = _fake_request(req_id="hma-partial")
+        sid = sched._ensure_session(req)
+        # Only group 0 stored — group 1 has no blocks
+        sched._client.store_block(
+            block_id=block_id_for(MODEL, 0, "h0", "kv:g0"),
+            model_id=MODEL,
+            start_pos=0,
+            kind="kv:g0",
+            token_hash="h0",
+            token_count=16,
+            session_id=sid,
+            payload=b"x",
+        )
+        matched, is_async = sched.get_num_new_matched_tokens(req, 0)
+        assert matched == 0
+        assert is_async is False
+    finally:
+        _stop_server(server)
+
+
+def test_request_finished_all_groups_cleans_up_state(tmp_path):
+    server, _ = _start_server(tmp_path)
+    try:
+        server_config = {
+            "host": "127.0.0.1",
+            "port": server.port,
+            "timeout": 10.0,
+            "model_id": MODEL,
+            "kind": "kv",
+        }
+        sched = SapwoodScheduler(FakeConfig(server.port), FakeKVCacheConfig(), server_config)
+        req = _fake_request(req_id="hma-fin")
+        sched.on_new_request(req)
+        sched._build_store_plans(req, FakeBlocks([FakeBlock(1, "h0")]))
+        assert req.request_id in sched._sessions
+        assert req.request_id in sched._pending_stores
+
+        delay_free, params = sched.request_finished_all_groups(req, ([1], [2]))
+        assert delay_free is False
+        assert params is None
+        assert req.request_id not in sched._sessions
+        assert req.request_id not in sched._stored_ids
+        assert req.request_id not in sched._pending_stores
+        assert req.request_id not in sched._pending_loads
+    finally:
+        _stop_server(server)
+
+
+def test_connector_subclasses_supports_hma_when_vllm_present(tmp_path):
+    """Simulate vLLM's KVConnectorBase_V1 + SupportsHMA and verify SapwoodKVConnector."""
+    server, _ = _start_server(tmp_path)
+    saved_modules = {}
+    fake_pkg_names = [
+        "vllm",
+        "vllm.distributed",
+        "vllm.distributed.kv_transfer",
+        "vllm.distributed.kv_transfer.kv_connector",
+        "vllm.distributed.kv_transfer.kv_connector.v1",
+        "vllm.distributed.kv_transfer.kv_connector.v1.base",
+    ]
+    for name in fake_pkg_names:
+        saved_modules[name] = sys.modules.get(name)
+
+    try:
+        class FakeKVConnectorBase_V1:
+            def __init__(self, vllm_config, role, kv_cache_config):
+                self._vllm_config = vllm_config
+                self._role = role
+                self._kv_cache_config = kv_cache_config
+                self._connector_metadata = None
+
+            def bind_connector_metadata(self, meta):
+                self._connector_metadata = meta
+
+        class FakeSupportsHMA(abc.ABC):
+            @abc.abstractmethod
+            def request_finished_all_groups(self, request, block_ids):
+                ...
+
+        class FakeRole:
+            SCHEDULER = "scheduler"
+            WORKER = "worker"
+
+        for name in fake_pkg_names[:-1]:
+            sys.modules[name] = types.ModuleType(name)
+        base_mod = types.ModuleType(fake_pkg_names[-1])
+        base_mod.KVConnectorBase_V1 = FakeKVConnectorBase_V1
+        base_mod.KVConnectorMetadata = object
+        base_mod.KVConnectorRole = FakeRole
+        base_mod.KVConnectorWorkerMetadata = object
+        base_mod.SupportsHMA = FakeSupportsHMA
+        sys.modules[fake_pkg_names[-1]] = base_mod
+
+        import sapwood.vllm_adapter as adapter_mod
+        importlib.reload(adapter_mod)
+
+        assert issubclass(adapter_mod.SapwoodKVConnector, FakeSupportsHMA)
+        conn = adapter_mod.SapwoodKVConnector(
+            FakeConfig(port=server.port),
+            FakeRole.SCHEDULER,
+            FakeKVCacheConfig(),
+        )
+        req = _fake_request(req_id="hma-conn")
+        conn.on_new_request(req)
+        assert conn.request_finished_all_groups(req, ([1], [2])) == (False, None)
+        conn.shutdown()
+    finally:
+        for name, mod in saved_modules.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+        import sapwood.vllm_adapter as adapter_mod
+        importlib.reload(adapter_mod)
+        _stop_server(server)

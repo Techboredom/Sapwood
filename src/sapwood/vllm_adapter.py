@@ -1,19 +1,27 @@
 """vLLM plugin integration (KV connector) — real API, UNVERIFIED.
 
-vLLM 0.34.0rc1 (``vllm/vllm-openai:nightly-f8b29fab414884206460fe63b983ca34fc6e3e9b``).
+vLLM 0.34.0rc1+ / 0.35 nightly.
 
-This module subclasses the real ``KVConnectorBase_V1`` and wires the sapwood
-disk cache in as the external KV tier for a vLLM worker. It is deliberately a
-narrow bridge:
+This module subclasses the real ``KVConnectorBase_V1`` and ``SupportsHMA`` and
+wires the sapwood disk cache in as the external KV tier for a vLLM worker. It
+is deliberately a narrow bridge:
 
 * **Store** (worker): as blocks are computed, the per-layer page bytes for
   the blocks in the current store plan are shipped to the sapwood server.
   Each logical block is a self-contained payload (one page per registered
-  layer), so a single block carries everything needed to resume it.
+  layer in the matching group(s)), so a single block carries everything needed
+  to resume it.
 * **Load** (worker): at the start of a forward pass, the blocks in the
   current load plan are fetched from the server in a batch and written into
   the paged KV buffer. The scheduler drives this through
   ``get_num_new_matched_tokens``.
+* **Hybrid Memory Allocator (HMA)**: implements ``SupportsHMA`` and
+  ``request_finished_all_groups`` so hybrid models (e.g. Inkling 2 Mini with
+  global attention, sliding-window local attention, and short-conv layers)
+  keep vLLM's Hybrid KV Cache Manager enabled. When KV cache groups have
+  different ``block_size`` values under HMA, each group is stored/loaded at
+  its own block granularity and external prefix hits are aligned to the LCM
+  of all group block sizes.
 
 What this does NOT do (and will not claim to do):
 
@@ -23,21 +31,17 @@ What this does NOT do (and will not claim to do):
 * The CacheBlend-style selective-recompute decision is likewise client-side
   (``cacheblend.py``). Only block bytes move through this connector.
 * It does not replicate vLLM's full offloading connector (sliding-window /
-  recurrent-state draining, EAGLE/MTP groups, partial tails, KV-group
-  alignment, GPU-block fences, async stores). It is single-step, full-prefix,
-  synchronous, best-effort.
+  recurrent-state draining, EAGLE/MTP groups, partial tails, GPU-block fences,
+  async stores). It is single-step, full-prefix, synchronous, best-effort.
 * The short-conv state of Inkling-class models is stored as an ordinary
   KV-cache layer (it is registered as a ``SlidingWindowSpec`` in vLLM), so
   nothing about it is special-cased here.
 
 Unavailable / unverified honest status
 --------------------------------------
-This file has never been executed against a running vLLM engine (the container
-is not in this environment). The signatures are taken from the verified
-``vllm/distributed/kv_transfer/kv_connector/v1/base.py`` in the 0.34.0rc1
-source tree, but the whole integration end-to-end is **NOT VERIFIED** and is
-not a production feature. Do not claim it works until it has been run against
-the actual model in the target container.
+The signatures are taken from ``vllm/distributed/kv_transfer/kv_connector/v1/base.py``
+in vLLM 0.34+, but end-to-end KV resume accuracy against a real model is
+**NOT YET VERIFIED** in this environment.
 
 Registration
 ------------
@@ -65,6 +69,7 @@ The ``sapwood-kv-server`` must be running and reachable at the configured
 from __future__ import annotations
 
 import logging
+import math
 import os
 import struct
 from dataclasses import dataclass, field
@@ -95,6 +100,10 @@ try:  # pragma: no cover - exercised only under vLLM
         KVConnectorRole,
         KVConnectorWorkerMetadata,  # kept for API parity; unused here
     )
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
+    except ImportError:
+        SupportsHMA = object  # type: ignore[assignment,misc]
 
     _VLLM_AVAILABLE = True
 except ImportError:  # pragma: no cover - vLLM absent
@@ -102,6 +111,7 @@ except ImportError:  # pragma: no cover - vLLM absent
     KVConnectorMetadata = object  # type: ignore[assignment,misc]
     KVConnectorRole = None  # type: ignore[assignment]
     KVConnectorWorkerMetadata = object  # type: ignore[assignment,misc]
+    SupportsHMA = object  # type: ignore[assignment,misc]
 
 
 # ---------------------------------------------------------------------------
@@ -671,6 +681,19 @@ class SapwoodScheduler:
                     continue
         return 16  # best-effort fallback; store still proceeds
 
+    def _group_block_sizes(self) -> list[int]:
+        groups = getattr(self.kv_cache_config, "kv_cache_groups", None) or []
+        if not groups:
+            return [self._block_size()]
+        return [self._block_size_for_group(i) for i in range(len(groups))]
+
+    def _has_heterogeneous_groups(self) -> bool:
+        sizes = self._group_block_sizes()
+        return len(set(sizes)) > 1
+
+    def _group_kind(self, group_idx: int) -> str:
+        return f"{self.kind}:g{group_idx}"
+
     # -- store bookkeeping ──────────────────────────────────────────────────
 
     def _build_store_plans(
@@ -679,20 +702,65 @@ class SapwoodScheduler:
         blocks,
         *,
         skip_ordinals: set[int] | None = None,
+        skip_group_ordinals: set[tuple[int, int]] | None = None,
     ) -> None:
         """Accumulate a store plan for the blocks in *blocks* allocated for
         this request. Idempotent: the server content-addresses blocks."""
-        block_size = self._block_size()
         stored = self._stored_ids.setdefault(request.request_id, set())
         sid = self._sessions.get(request.request_id)
         req_tokens = _request_tokens(request)
         skip = skip_ordinals or set()
+        skip_pairs = skip_group_ordinals or set()
 
+        if self._has_heterogeneous_groups():
+            plans: list[SapwoodStorePlan] = []
+            for group_idx, ordinal, block in _iter_group_blocks(blocks):
+                if ordinal in skip or (group_idx, ordinal) in skip_pairs:
+                    continue
+                if getattr(block, "is_null", False):
+                    continue
+                gpu_id = getattr(block, "block_id", None)
+                if gpu_id is None:
+                    continue
+                gpu_id = int(gpu_id)
+                if gpu_id == 0:
+                    continue
+                hash_val = getattr(block, "block_hash", None)
+                if hash_val is None:
+                    continue
+                group_bs = self._block_size_for_group(group_idx)
+                start_pos = ordinal * group_bs
+                kind = self._group_kind(group_idx)
+                token_hash = str(hash_val)
+                logical = block_id_for(self.model_id, start_pos, token_hash, kind)
+                if logical in stored:
+                    continue
+                stored.add(logical)
+                blk_tokens: list[int] | None = None
+                if req_tokens is not None and start_pos + group_bs <= len(req_tokens):
+                    blk_tokens = req_tokens[start_pos:start_pos + group_bs]
+                plans.append(
+                    SapwoodStorePlan(
+                        req_id=request.request_id,
+                        logical_block_id=logical,
+                        start_pos=start_pos,
+                        token_hash=token_hash,
+                        token_count=group_bs,
+                        kind=kind,
+                        gpu_block_ids={group_idx: gpu_id},
+                        session_id=sid,
+                        tokens=blk_tokens,
+                    )
+                )
+            self._pending_stores.setdefault(request.request_id, []).extend(plans)
+            return
+
+        block_size = self._block_size()
         # ordinal -> per-group gpu_block_ids, and token_hash (first-seen).
         by_ordinal_gpu: dict[int, dict[int, int]] = {}
         by_ordinal_hash: dict[int, str] = {}
         for group_idx, ordinal, block in _iter_group_blocks(blocks):
-            if ordinal in skip:
+            if ordinal in skip or (group_idx, ordinal) in skip_pairs:
                 continue
             if getattr(block, "is_null", False):
                 continue
@@ -708,7 +776,7 @@ class SapwoodScheduler:
             by_ordinal_gpu.setdefault(ordinal, {})[group_idx] = gpu_id
             if by_ordinal_hash.get(ordinal) is None:
                 by_ordinal_hash[ordinal] = str(hash_val)
-        plans: list[SapwoodStorePlan] = []
+        plans = []
         for ordinal in sorted(by_ordinal_gpu):
             token_hash = by_ordinal_hash.get(ordinal)
             if token_hash is None:
@@ -718,7 +786,7 @@ class SapwoodScheduler:
             if logical in stored:
                 continue
             stored.add(logical)
-            blk_tokens: list[int] | None = None
+            blk_tokens = None
             if req_tokens is not None and start_pos + block_size <= len(req_tokens):
                 blk_tokens = req_tokens[start_pos:start_pos + block_size]
             plans.append(
@@ -737,6 +805,68 @@ class SapwoodScheduler:
         self._pending_stores.setdefault(request.request_id, []).extend(plans)
 
     # -- load bookkeeping ───────────────────────────────────────────────────
+
+    def _build_load_plans_hma(
+        self,
+        request,
+        blocks,
+        num_external_tokens: int,
+    ) -> set[tuple[int, int]]:
+        """Plan per-group external KV loads for heterogeneous HMA groups."""
+        if num_external_tokens <= 0:
+            return set()
+        session = self._session(request)
+        if not session:
+            return set()
+        stored_by_key: dict[tuple[str, int], dict] = {}
+        for b in session.get("blocks", []) or []:
+            try:
+                key = (str(b.get("kind", "")), int(b.get("start_pos", 0)))
+                if key not in stored_by_key:
+                    stored_by_key[key] = b
+            except (TypeError, ValueError):
+                continue
+        if not stored_by_key:
+            return set()
+        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+        external_end = computed + int(num_external_tokens)
+        plans: list[SapwoodLoadPlan] = []
+        loaded_pairs: set[tuple[int, int]] = set()
+        stored_ids = self._stored_ids.setdefault(request.request_id, set())
+        for group_idx, ordinal, block in _iter_group_blocks(blocks):
+            if getattr(block, "is_null", False):
+                continue
+            gpu_id = getattr(block, "block_id", None)
+            if gpu_id is None:
+                continue
+            gpu_id = int(gpu_id)
+            if gpu_id == 0:
+                continue
+            group_bs = self._block_size_for_group(group_idx)
+            start = ordinal * group_bs
+            end = start + group_bs
+            if end <= computed or start >= external_end:
+                continue
+            stored = stored_by_key.get((self._group_kind(group_idx), start))
+            if stored is None:
+                continue
+            logical_id = str(stored.get("block_id", ""))
+            if not logical_id:
+                continue
+            loaded_pairs.add((group_idx, ordinal))
+            stored_ids.add(logical_id)
+            plans.append(
+                SapwoodLoadPlan(
+                    req_id=request.request_id,
+                    logical_block_id=logical_id,
+                    start_pos=start,
+                    token_count=int(stored.get("token_count", group_bs)) or group_bs,
+                    gpu_block_ids={group_idx: gpu_id},
+                )
+            )
+        if plans:
+            self._pending_loads.setdefault(request.request_id, []).extend(plans)
+        return loaded_pairs
 
     def _build_load_plans(self, request, blocks, num_external_tokens: int) -> set[int]:
         """Plan external KV loads and return the set of loaded block ordinals."""
@@ -805,28 +935,17 @@ class SapwoodScheduler:
     def on_new_request(self, request) -> None:
         self._ensure_session(request)
 
-    def get_num_new_matched_tokens(self, request, num_computed_tokens):
-        """Return (tokens the server can provide beyond num_computed_tokens,
-        load_kv_async=False).
-
-        Verifies contiguous position alignment, token prefix equality (when
-        available), and server-side block existence in a single batched
-        ``exists_blocks`` round-trip.
-        """
-        if getattr(request, "skip_reading_external_kv", False):
-            return 0, False
-        session = self._session(request)
-        if not session:
-            return 0, False
-        computed = int(num_computed_tokens)
-        req_tokens = _request_tokens(request)
-        raw_blocks = session.get("blocks", []) or []
+    def _collect_contiguous_candidates(
+        self,
+        raw_blocks: list[dict],
+        computed: int,
+        req_tokens: list[int] | None,
+    ) -> list[tuple[str, int]]:
         try:
             blocks = sorted(raw_blocks, key=lambda b: int(b.get("start_pos", 0)))
         except (TypeError, ValueError):
             blocks = list(raw_blocks)
 
-        # First collect contiguous, token-verified candidates locally
         candidates: list[tuple[str, int]] = []
         cursor = computed
         for b in blocks:
@@ -857,22 +976,79 @@ class SapwoodScheduler:
                 break
             candidates.append((str(bid), count))
             cursor = end
+        return candidates
 
+    def _batch_exists(self, candidate_ids: list[str]) -> dict[str, bool] | None:
+        try:
+            if hasattr(self._client, "exists_blocks"):
+                return self._client.exists_blocks(candidate_ids, self.model_id)
+            return {
+                bid: bool(self._client.exists_block(bid, self.model_id))
+                for bid in candidate_ids
+            }
+        except _IO_ERRORS as e:
+            log.warning("exists_blocks failed: %s", e)
+            return None
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        """Return (tokens the server can provide beyond num_computed_tokens,
+        load_kv_async=False).
+
+        Verifies contiguous position alignment, token prefix equality (when
+        available), and server-side block existence in a single batched
+        ``exists_blocks`` round-trip. Under heterogeneous HMA groups, matches
+        each group independently and aligns to the LCM of all group block sizes.
+        """
+        if getattr(request, "skip_reading_external_kv", False):
+            return 0, False
+        session = self._session(request)
+        if not session:
+            return 0, False
+        computed = int(num_computed_tokens)
+        req_tokens = _request_tokens(request)
+        raw_blocks = session.get("blocks", []) or []
+
+        if self._has_heterogeneous_groups():
+            group_sizes = self._group_block_sizes()
+            align = math.lcm(*group_sizes)
+            by_kind: dict[str, list[dict]] = {}
+            for b in raw_blocks:
+                by_kind.setdefault(str(b.get("kind", "")), []).append(b)
+            per_group_candidates: list[list[tuple[str, int]]] = []
+            all_ids: list[str] = []
+            for group_idx in range(len(group_sizes)):
+                cands = self._collect_contiguous_candidates(
+                    by_kind.get(self._group_kind(group_idx), []),
+                    computed,
+                    req_tokens,
+                )
+                if not cands:
+                    return 0, False
+                per_group_candidates.append(cands)
+                all_ids.extend(bid for bid, _ in cands)
+            presence = self._batch_exists(all_ids)
+            if presence is None:
+                return 0, False
+            group_totals: list[int] = []
+            for cands in per_group_candidates:
+                gtotal = 0
+                for bid, count in cands:
+                    if not presence.get(bid, False):
+                        break
+                    gtotal += count
+                group_totals.append(gtotal)
+            matched = min(group_totals) if group_totals else 0
+            # Align end position to LCM of all group block sizes
+            end_aligned = ((computed + matched) // align) * align
+            aligned_new = max(0, end_aligned - computed)
+            return int(aligned_new), False
+
+        candidates = self._collect_contiguous_candidates(raw_blocks, computed, req_tokens)
         if not candidates:
             return 0, False
 
-        # Batch-verify existence on the server in one round-trip
-        candidate_ids = [bid for bid, _ in candidates]
-        try:
-            if hasattr(self._client, "exists_blocks"):
-                presence = self._client.exists_blocks(candidate_ids, self.model_id)
-            else:
-                presence = {
-                    bid: bool(self._client.exists_block(bid, self.model_id))
-                    for bid in candidate_ids
-                }
-        except _IO_ERRORS as e:
-            log.warning("exists_blocks failed: %s", e)
+        presence = self._batch_exists([bid for bid, _ in candidates])
+        if presence is None:
             return 0, False
 
         total = 0
@@ -883,8 +1059,12 @@ class SapwoodScheduler:
         return int(total), False
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
-        loaded_ordinals = self._build_load_plans(request, blocks, num_external_tokens)
-        self._build_store_plans(request, blocks, skip_ordinals=loaded_ordinals)
+        if self._has_heterogeneous_groups():
+            loaded_pairs = self._build_load_plans_hma(request, blocks, num_external_tokens)
+            self._build_store_plans(request, blocks, skip_group_ordinals=loaded_pairs)
+        else:
+            loaded_ordinals = self._build_load_plans(request, blocks, num_external_tokens)
+            self._build_store_plans(request, blocks, skip_ordinals=loaded_ordinals)
 
     def build_connector_meta(self, scheduler_output):
         store_plans: list[SapwoodStorePlan] = []
@@ -906,6 +1086,13 @@ class SapwoodScheduler:
             self._pending_loads.pop(req_id, None)
         # No blocking work here; stores happen worker-side during execution.
         return False, None
+
+    def request_finished_all_groups(
+        self,
+        request,
+        block_ids: tuple[list[int], ...],
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return self.request_finished(request, block_ids)
 
     def shutdown(self) -> None:
         try:
@@ -936,9 +1123,9 @@ def _ordinal_in_group(blocks, group_idx: int, block) -> int | None:
 
 if _VLLM_AVAILABLE:
 
-    class SapwoodKVConnector(KVConnectorBase_V1):  # type: ignore[misc]
-        """vLLM KV connector — store computed blocks to sapwood; load cached
-        blocks on resume.
+    class SapwoodKVConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[misc]
+        """vLLM KV connector (HMA-compatible) — store computed blocks to
+        sapwood; load cached blocks on resume.
 
         UNVERIFIED: not run against a real engine. See module docstring.
         """
@@ -1024,6 +1211,17 @@ if _VLLM_AVAILABLE:
         def request_finished(self, request, block_ids):
             if self.connector_scheduler is not None:
                 return self.connector_scheduler.request_finished(request, block_ids)
+            return False, None
+
+        def request_finished_all_groups(
+            self,
+            request,
+            block_ids: tuple[list[int], ...],
+        ) -> tuple[bool, dict[str, Any] | None]:
+            if self.connector_scheduler is not None:
+                return self.connector_scheduler.request_finished_all_groups(
+                    request, block_ids
+                )
             return False, None
 
 else:  # vLLM absent
