@@ -6,7 +6,7 @@ A **network-based disk KV cache for vLLM**. Its purpose: keep long conversations
 conversations can live under one model's limited GPU memory by keeping only a
 hot window on-device while the rest lives in a shared disk store.
 
-Built from scratch on vLLM's native KV-connector API. 
+Built from scratch on vLLM's native KV-connector API.
 
 ## Goal
 
@@ -107,7 +107,7 @@ rehydratable into the engine's paged buffer. Confirmed on-by-construction but
             │     ▼                                              │
             │  SapwoodKVConnector  (thin shim; see vllm_adapter) │
             │     │                                              │
-            │     ▼  framed TCP (JSON control + binary blocks)    │
+            │     ▼  framed TCP/TLS (JSON control + binary)      │
             │                                                     │
             │  ┌───────────────────────┐                         │
             │  │  sapwood-kv-server   │   cache-dir             │
@@ -118,23 +118,38 @@ rehydratable into the engine's paged buffer. Confirmed on-by-construction but
 ```
 
 - **Disk store** (`storage.py`) — content-addressed blocks + a per-session
-  index, atomic writes. One server owns it.
-- **Network protocol** (`protocol.py`) — length-prefixed frames: JSON header
-  for control + binary payload for blocks. No base64 overhead.
-- **Server** (`server.py`) — `sapwood-kv-server`; one thread per client; owns
-  the disk store and the session index.
-- **Resume manager** (`connector.py`) — protocol-backed store/load/resume.
+  index with atomic temp+rename writes, ID validation (path-traversal safe),
+  thread-safe locking, CRC32 integrity verification, LRU/TTL eviction
+  (`BlockStore.evict`), and orphan garbage collection (`gc_orphans`). One
+  server owns it.
+- **Network protocol** (`protocol.py`) — length-prefixed frames over TCP or
+  TLS 1.2+ (including mTLS): JSON header for control + raw binary payload for
+  blocks (no base64 overhead). Supports shared-secret `auth` handshake,
+  single-block and batch verbs (`exists_blocks`, `load_blocks` with
+  single-frame multi-block packing and automatic chunking near the frame size
+  limit), plus `gc_orphans` and `evict` RPCs. `KVCacheClient` serializes
+  socket access safely across threads.
+- **Server** (`server.py`) — `sapwood-kv-server`; bounded thread-per-client
+  server (`--max-connections`), optional TLS/mTLS and constant-time token auth,
+  optional LRU disk quota (`--max-cache-bytes`) and TTL (`--block-ttl-seconds`),
+  graceful corruption fallback to recompute, `--healthcheck`, and clean
+  `SIGTERM` shutdown.
+- **Resume manager** (`connector.py`) — protocol-backed store/load/resume
+  using batch `load_blocks` / `exists_blocks`, retrieval-window assembly,
+  CacheBlend selective recompute, and `gc_orphans` / `evict` helpers.
 - **RAG-style selection** (`retrieval.py`) — decides which blocks enter the
-  hot GPU window (recency + pinned anchors; semantic scorer is a pluggable
-  hook).
+  hot GPU window using pinned anchors + recency + lexical relevance
+  (token-overlap **Jaccard** or IDF-weighted **Okapi BM25**, plus a pluggable
+  semantic `scorer=` hook).
 - **vLLM connector** (`vllm_adapter.py`) — a `KVConnectorBase_V1`
   subclass wired against the real vLLM 0.34.0rc1 API (scheduler + worker
-  sides, store + load paths). **UNVERIFIED**: never run against a real
-  engine — see the module docstring.
+  sides, batch `exists_blocks` / `load_blocks`, TLS/auth config, token-verified
+  prefix matching, and safe tensor page serialization/rehydration).
+  **UNVERIFIED**: never run against a real engine — see the module docstring.
 
 ## Quick start (this repository)
 
-The repository ships with no dependencies beyond a Python 3.10+; the server
+The repository ships with no dependencies beyond Python 3.10+; the server
 uses stdlib only. Dev tooling uses pytest.
 
 ```bash
@@ -166,12 +181,109 @@ with KVCacheClient("127.0.0.1", 7676) as client:
                        kind="prefix", token_hash="<hash>", token_count=16,
                        session_id=sid, payload=b"...")
 
-    # resume without recomputing: load selected blocks from disk
+    # batch existence check or batch load in one round-trip
+    present = client.exists_blocks(["b1", "b2"], model_id="Inkling-2-Mini")
+    loaded = client.load_blocks(["b1", "b2"], model_id="Inkling-2-Mini")
+
+    # resume without recomputing: batch-loads selected blocks from the server
     mgr = KVResumeManager(client)
     hot = mgr.resume_session(sid)   # list of (meta, payload), oldest first
 ```
 
-See `tests/test_protocol.py` for a complete worked example.
+See `tests/test_protocol.py`, `tests/test_features.py`, and
+`tests/test_security.py` for complete worked examples.
+
+## Security (TLS, mTLS, and token auth)
+
+For any non-loopback deployment, enable both TLS and token authentication (or
+mutual TLS):
+
+- **TLS 1.2+**: pass `--tls-certfile` and `--tls-keyfile` (or set
+  `SAPWOOD_TLS_CERTFILE` / `SAPWOOD_TLS_KEYFILE`). Add `--tls-cafile` and
+  `--tls-require-client-cert` to require client certificates (**mTLS**).
+- **Token auth**: pass `--auth-token` / `--auth-token-file` (or set
+  `SAPWOOD_AUTH_TOKEN` / `SAPWOOD_AUTH_TOKEN_FILE`). Every new connection must
+  complete an `{"type": "auth", "token": "..."}` handshake (verified in
+  constant time with `hmac.compare_digest`) before any cache operation is
+  accepted; invalid or missing credentials raise `AuthenticationError` and
+  close the connection.
+
+```bash
+# server with TLS + token file
+sapwood-kv-server --host 0.0.0.0 --port 7676 \
+    --tls-certfile /etc/sapwood/server.pem \
+    --tls-keyfile /etc/sapwood/server.key \
+    --auth-token-file /etc/sapwood/token
+```
+
+```python
+from sapwood import KVCacheClient
+
+with KVCacheClient(
+    "cache.internal",
+    7676,
+    auth_token="my-shared-secret",
+    tls=True,
+    tls_cafile="/etc/sapwood/ca.pem",
+    # optional for mTLS:
+    # tls_certfile="/etc/sapwood/client.pem",
+    # tls_keyfile="/etc/sapwood/client.key",
+) as client:
+    assert client.ping()
+```
+
+In `vllm_adapter.py`, configure `auth_token` / `auth_token_file`, `tls`,
+`tls_cafile`, `tls_certfile`, `tls_keyfile`, `tls_server_hostname`, or
+`tls_insecure_skip_verify` inside `kv_connector_extra_config` (or set
+`SAPWOOD_AUTH_TOKEN` / `SAPWOOD_AUTH_TOKEN_FILE` / `SAPWOOD_TLS_CAFILE` in the
+vLLM worker environment).
+
+## Deploying with Docker / Podman
+
+A multi-stage, non-root `Dockerfile` (based on `python:3.12-slim`) is included
+at the repo root. All `sapwood-kv-server` flags can be supplied via
+`SAPWOOD_*` environment variables or appended as CLI arguments, and the built-in
+`HEALTHCHECK` runs `sapwood-kv-server --healthcheck` (automatically honoring
+`SAPWOOD_PORT`, TLS, and auth settings).
+
+```bash
+# build the image (works with docker or podman)
+docker build -t sapwood-kv:latest .
+
+# run with persistent disk cache, 10 GiB LRU quota, TLS, and token auth
+docker run -d --name sapwood-kv \
+    -p 7676:7676 \
+    -v sapwood-cache:/data/cache \
+    -v /path/to/certs:/etc/sapwood:ro \
+    -e SAPWOOD_MAX_CACHE_BYTES=10737418240 \
+    -e SAPWOOD_BLOCK_TTL_SECONDS=86400 \
+    -e SAPWOOD_TLS_CERTFILE=/etc/sapwood/server.pem \
+    -e SAPWOOD_TLS_KEYFILE=/etc/sapwood/server.key \
+    -e SAPWOOD_AUTH_TOKEN_FILE=/etc/sapwood/token \
+    sapwood-kv:latest
+
+# or run backed by an external Valkey server
+docker run -d --name sapwood-kv \
+    -p 7676:7676 \
+    -e SAPWOOD_BACKEND=valkey \
+    -e SAPWOOD_VALKEY_URL=redis://valkey:6379/0 \
+    -e SAPWOOD_BLOCK_TTL_SECONDS=3600 \
+    -e SAPWOOD_AUTH_TOKEN="change-me" \
+    sapwood-kv:latest
+```
+
+### Forgejo CI container build
+
+`.forgejo/workflows/build-container.yml` runs `pytest` and builds/pushes the
+image via Docker Buildx to `ctr.int.techboredom.com:8444/sapwood/sapwood-server`:
+
+- **Push to `main`**: tags `<pyproject-version>-<short-sha>` and `latest`.
+- **Git tags** (`v*` or `0.1.0`): strips any leading `v` (e.g. `v0.1.0` -> `0.1.0`), and also updates `latest` for non-prerelease tags.
+- **Pull requests**: runs tests and builds the image without pushing.
+- **Manual trigger (`workflow_dispatch`)**: supports an optional `build_version` tag override.
+
+Configure `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` as Forgejo Actions
+secrets on the repo/org before running.
 
 ## Storage backends
 
@@ -180,41 +292,83 @@ backend is invisible to clients. Two are supported:
 
 | Backend | Where | Notes |
 | --- | --- | --- |
-| `disk` (default) | local files under `--cache-dir` | 100% stdlib, atomic temp+rename writes |
-| `valkey` | a Valkey server over TCP (`--valkey-url`) | remote / shared across nodes |
+| `disk` (default) | local files under `--cache-dir` | 100% stdlib, atomic temp+rename writes, LRU/TTL eviction |
+| `valkey` | a Valkey server over TCP (`--valkey-url`) | remote / shared across nodes, binary framing + `EX` TTL |
 
 No third-party client is needed for either — the Valkey backend speaks RESP2
-through a minimal stdlib client (`valkey_client.py`), so the package stays
-dependency-free and US-origin. Valkey itself is a Linux Foundation project
-(BSD-3-Clause) — not a Chinese-origin dependency.
+through a minimal thread-safe stdlib client (`valkey_client.py`), so the
+package stays dependency-free and US-origin. Valkey itself is a Linux
+Foundation project (BSD-3-Clause) — not a Chinese-origin dependency.
 
 ```bash
-# remote, shared across nodes
-sapwood-kv-server --backend valkey --valkey-url redis://127.0.0.1:6379/0
+# remote, shared across nodes (with 1-hour TTL per block)
+sapwood-kv-server --backend valkey --valkey-url redis://127.0.0.1:6379/0 \
+    --block-ttl-seconds 3600
 
-# one server, one disk (the default)
-sapwood-kv-server --cache-dir .sapwood-cache
+# one server, one disk (the default, with a 10 GiB LRU quota)
+sapwood-kv-server --cache-dir .sapwood-cache --max-cache-bytes 10737418240
 ```
 
 Implementation notes / limits:
 
-- **Keys**: `sb:blk:<model_slug>:<block_id>` (one JSON doc with the base64
-  payload + meta) and `sb:sess:<session_id>` (session descriptor).
-- **Values are single keys** — a block's meta + binary payload round-trip in one
-  `GET`.
-- **Session listing** scans `sb:sess:*` and filters — fine for small-to-moderate
-  session counts, not designed for 100k+ sessions.
-- **Concurrency**: single writer per session (`append_block` is
-  read-modify-write), same assumption as the disk backend; `create` uses an
-  atomic `SET NX`. Run one `sapwood-kv-server` per Valkey database.
+- **Keys**: `sb:blk:<model_slug>:<block_id>` and `sb:sess:<session_id>`.
+- **Binary block encoding**: blocks are stored as a single compact binary
+  frame (`SWB2` magic + JSON metadata + raw KV payload bytes) so a block's
+  metadata and payload round-trip in one `GET` with zero base64 overhead.
+  Legacy v1 JSON+base64 block entries are still decoded seamlessly on read.
+- **Key iteration**: uses cursor-based `SCAN` (not blocking `KEYS`) on
+  `ValkeyClient` to list blocks/sessions without stalling the server (falling
+  back to `KEYS` only for minimal test doubles). Listing sessions still scans
+  `sb:sess:*` — fine for small-to-moderate session counts, not designed for
+  100k+ sessions.
+- **TTL**: setting `--block-ttl-seconds` (`ServerConfig.block_ttl_seconds`)
+  passes `EX <seconds>` on `ValkeyBlockStore.store` so Valkey expires block
+  keys natively.
+- **Concurrency**: `ValkeyClient` serializes socket I/O with an `RLock`, and
+  `ValkeySessionIndex` guards session mutations per process (`create` uses
+  atomic `SET NX`). Across processes, run one `sapwood-kv-server` per Valkey
+  database.
 - The optional `valkey`/`redis` PyPI client is *not* used — the RESP2 client is
   stdlib-only. If you'd rather use the official client, pass a `client` object
-  (anything with `set`/`get`/`delete`/`exists`/`keys`) to
-  `sapwood.valkey_backend.make_backend(config, client=...)`.
+  (anything with `set`/`get`/`delete`/`exists`/`keys`, plus optional
+  `get_bytes`/`scan`) to `sapwood.valkey_backend.make_backend(config, client=...)`.
 - Live-server end-to-end (vLLM -> server -> Valkey -> resume) is **not**
   verified in this environment — the backend logic is covered by tests with an
   in-process fake client, but a real Valkey server must be run for an actual
   deploy.
+
+## Integrity, eviction, and garbage collection
+
+- **CRC32 payload integrity**: both `BlockStore` and `ValkeyBlockStore` record
+  `size_bytes` and an unsigned `crc32` checksum in block metadata on `store`,
+  and verify both on `load` (raising `BlockCorruptedError` on mismatch; legacy
+  blocks without `crc32` remain readable). Over the network protocol,
+  `CacheService` catches `BlockCorruptedError`, logs the failure, and reports
+  `found: False, corrupted: True` so clients safely fall back to recomputing
+  the block instead of loading corrupt KV state.
+- **LRU & TTL eviction**:
+  - On the **disk** backend, `BlockStore.load` updates the `.bin` file's
+    `mtime` for LRU tracking. Configure `--max-cache-bytes` and/or
+    `--block-ttl-seconds` on `sapwood-kv-server` to auto-evict expired or
+    least-recently-used blocks after each `store_block` (protecting the newly
+    stored block), or trigger eviction explicitly via `client.evict(...)` /
+    `mgr.evict(...)`.
+  - On the **Valkey** backend, `--block-ttl-seconds` sets native key expiry
+    (`EX`) on every stored block.
+- **Orphan garbage collection**: deleting a session leaves its blocks on disk
+  so shared blocks referenced by other sessions are not broken. Run
+  `client.gc_orphans()` or `mgr.gc_orphans()` (backed by
+  `sapwood.gc_orphans(store, sessions)`) to reclaim blocks no longer
+  referenced by any session while preserving shared blocks.
+
+```python
+# manual maintenance over the framed protocol
+gc_stats = mgr.gc_orphans()
+# -> {"deleted_blocks": 4, "freed_bytes": 65536, "retained_blocks": 8}
+
+evict_stats = mgr.evict(max_bytes=1024 * 1024 * 1024, max_age_seconds=3600)
+# -> {"deleted_blocks": 3, "freed_bytes": 49152, "remaining_bytes": ...}
+```
 
 ## Retrieval-assembly (hot window)
 
@@ -224,7 +378,11 @@ The RAG-style path decides *which* blocks enter the GPU window each turn:
 from sapwood import KVResumeManager, BlockSelectionPolicy, assemble_window
 from sapwood.connector import build_default_manager
 
-mgr = build_default_manager("127.0.0.1", 7676, "Inkling-2-Mini", max_hot_blocks=4)
+mgr = build_default_manager(
+    "127.0.0.1", 7676, "Inkling-2-Mini",
+    max_hot_blocks=4,
+    relevance_mode="bm25",   # "jaccard" (default) or "bm25" (IDF-weighted)
+)
 
 # 1) assemble the window (e.g. a 256K-token budget, 1M conversation):
 selected, summary = mgr.assemble_context(
@@ -233,18 +391,24 @@ selected, summary = mgr.assemble_context(
     pinned=["b_anchor_system_prompt"],  # anchors always kept
 )
 
-# 2) load the payloads for those blocks
+# 2) batch-load the payloads for those blocks in one round-trip
 hot = mgr.resume_session(session_id, query_tokens=[...])
 for meta, payload in hot:
     ...  # feed to vLLM / restore KV
 ```
 
 `assemble_context` (and `resume_session(query_tokens=...)`) scores every stored
-block by **lexical relevance to the query** (token-overlap Jaccard) plus a
-**recency bonus**, force-includes pinned anchors, then greedily fills the
-budget and returns the blocks ordered **oldest-first** so the model sees a
-coherent, ordered context.
+block by **lexical relevance to the query** plus a **recency bonus**,
+force-includes pinned anchors, then greedily fills the budget and returns the
+blocks ordered **oldest-first** so the model sees a coherent, ordered context.
 
+- **Two built-in lexical modes**:
+  - `relevance_mode="jaccard"` (default): token-overlap Jaccard similarity
+    blended with recency.
+  - `relevance_mode="bm25"`: Okapi BM25 with IDF weighting computed across all
+    blocks in the session (`compute_idf`, `bm25_score`, `bm25_scorer`),
+    normalized to `[0, 1]` before blending with recency so rare query tokens
+    outweigh high-frequency boilerplate/stopwords.
 - **Relevance is lexical, not semantic.** A semantic (embedding-based) scorer
   can be plugged in via the `scorer=` argument to `assemble_window` / the
   `BlockSelectionPolicy` hook — it is not bundled here.
@@ -309,40 +473,68 @@ model; this layer stays model-free and fully testable.
 python3 -m pytest -q
 ```
 
-All 76 tests pass (storage, protocol round-trip over a real socket, server
-end-to-end, retrieval selection).
+144 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
+protocol & batch verbs over real sockets, TLS/mTLS & token auth, CLI
+healthcheck/SIGTERM, server end-to-end, retrieval & BM25, CacheBlend planning,
+Valkey backend/RESP2, regression suite, and non-tensor adapter tests). An
+additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
+`torch` is installed (and are skipped otherwise).
 
 ## Configuration
 
-| Setting | Where | Notes |
+| Setting (CLI / Env var) | Where | Notes |
 | --- | --- | --- |
-| `--host` / `--port` | `sapwood-kv-server` | protocol endpoint |
-| `--cache-dir` | `sapwood-kv-server` | disk store root (default `.sapwood-cache`) |
-| `--backend` | `sapwood-kv-server` | `disk` (default) or `valkey` |
-| `--valkey-url` | `sapwood-kv-server` | Valkey URL when `--backend=valkey` (default `redis://127.0.0.1:6379/0`) |
-| `block_size` (tokens) | `config.ClientConfig` | must match vLLM's KV block size |
-| `max_hot_blocks` | `config.ClientConfig` | hot window size in GPU |
+| `--host` / `SAPWOOD_HOST` | `sapwood-kv-server` / `ServerConfig` | listen host (default `127.0.0.1`; `0.0.0.0` in container) |
+| `--port` / `SAPWOOD_PORT` | `sapwood-kv-server` / `ServerConfig` | listen port (default `7676`) |
+| `--cache-dir` / `SAPWOOD_CACHE_DIR` | `sapwood-kv-server` / `ServerConfig` | disk store root (default `.sapwood-cache`; `/data/cache` in container) |
+| `--backend` / `SAPWOOD_BACKEND` | `sapwood-kv-server` / `ServerConfig` | `disk` (default) or `valkey` |
+| `--valkey-url` / `SAPWOOD_VALKEY_URL` | `sapwood-kv-server` / `ServerConfig` | Valkey URL when `--backend=valkey` (default `redis://127.0.0.1:6379/0`) |
+| `--max-connections` / `SAPWOOD_MAX_CONNECTIONS` | `sapwood-kv-server` / `ServerConfig` | max concurrent client connections (default `256`) |
+| `--max-cache-bytes` / `SAPWOOD_MAX_CACHE_BYTES` | `sapwood-kv-server` / `ServerConfig` | optional disk quota in bytes; LRU eviction when exceeded (`None` = unbounded) |
+| `--block-ttl-seconds` / `SAPWOOD_BLOCK_TTL_SECONDS` | `sapwood-kv-server` / `ServerConfig` | optional block TTL in seconds (disk eviction & Valkey `EX`; `None` = no expiry) |
+| `--auth-token` / `SAPWOOD_AUTH_TOKEN` | `sapwood-kv-server` / `ServerConfig` | optional shared-secret bearer token |
+| `--auth-token-file` / `SAPWOOD_AUTH_TOKEN_FILE` | `sapwood-kv-server` / `ServerConfig` | path to file containing shared-secret auth token |
+| `--tls-certfile` / `SAPWOOD_TLS_CERTFILE` | `sapwood-kv-server` / `ServerConfig` | PEM server certificate path (enables TLS 1.2+) |
+| `--tls-keyfile` / `SAPWOOD_TLS_KEYFILE` | `sapwood-kv-server` / `ServerConfig` | PEM private key path |
+| `--tls-cafile` / `SAPWOOD_TLS_CAFILE` | `sapwood-kv-server` / `ServerConfig` | PEM CA bundle for client verification (mTLS) |
+| `--tls-require-client-cert` / `SAPWOOD_TLS_REQUIRE_CLIENT_CERT` | `sapwood-kv-server` / `ServerConfig` | require valid client certs (mTLS; requires `--tls-cafile`) |
+| `--healthcheck` | `sapwood-kv-server` | probe local server (TLS/auth aware) and exit 0/1 |
+| `--log-level` / `SAPWOOD_LOG_LEVEL` | `sapwood-kv-server` | server log verbosity (default `INFO`) |
+| `block_size` (tokens) | `config.ClientConfig` | must match vLLM's KV block size (default `16`) |
+| `max_hot_blocks` | `config.ClientConfig` | hot window size in GPU (default `4`) |
+| `window_max_tokens` | `config.ClientConfig` | optional hard token budget for the hot window (`None` = unbounded) |
 | `pinned_blocks` | `ClientConfig` / `BlockSelectionPolicy` | block ids kept in the window regardless of recency |
-| `recompute_fraction` | `config.ClientConfig` | CacheBlend selective-recompute budget (default 0.15) |
+| `relevance_mode` | `config.ClientConfig` | lexical scorer: `"jaccard"` (default) or `"bm25"` (IDF-weighted) |
+| `relevance_weight` / `recency_weight` | `config.ClientConfig` | lexical relevance vs. recency weights (defaults `1.0` / `0.25`) |
+| `recompute_fraction` | `config.ClientConfig` | CacheBlend selective-recompute budget (default `0.15`) |
+| `auth_token` / `tls*` | `config.ClientConfig` / `KVCacheClient` | client bearer token and TLS/mTLS transport settings |
 
 ## Project layout
 
 ```
 sapwood/
+├── .forgejo/
+│   └── workflows/
+│       └── build-container.yml # Forgejo CI: pytest + Buildx build/push to internal registry
+├── Dockerfile                # multi-stage, non-root container image for sapwood-kv-server
+├── .dockerignore             # excludes venv, tests, git, caches from image context
 ├── pyproject.toml            # package metadata (src layout), console script
 ├── LICENSE                   # MIT
 ├── README.md
+├── docs/
+│   ├── CONTAINER-RUNBOOK.md  # target container verification checklist
+│   └── looped-architecture.md# Inkling 2 Mini looped-core analysis
 ├── src/sapwood/
 │   ├── __init__.py           # public API
-│   ├── storage.py            # content-addressed BlockStore + SessionIndex
-│   ├── protocol.py           # framed TCP protocol (KVCacheClient + helpers)
-│   ├── server.py             # CacheService + CacheServer + CLI entry
-│   ├── retrieval.py          # BlockSelectionPolicy (RAG-style hot window)
-│   ├── cacheblend.py        # selective-recompute planning (CacheBlend-style)
-│   ├── valkey_backend.py    # remote Valkey storage (remote/shared)
-│   ├── valkey_client.py     # minimal stdlib RESP2 client
-│   ├── connector.py          # KVResumeManager (resume/store/lifecycle)
-│   ├── config.py             # ServerConfig / ClientConfig
+│   ├── storage.py            # content-addressed BlockStore, SessionIndex, CRC32, LRU/TTL eviction, orphan GC
+│   ├── protocol.py           # framed TCP/TLS protocol (KVCacheClient, auth, single + batch verbs)
+│   ├── server.py             # CacheService + CacheServer (TLS/auth/SIGTERM) + CLI entry
+│   ├── retrieval.py          # BlockSelectionPolicy, Jaccard & Okapi BM25/IDF window assembly
+│   ├── cacheblend.py         # selective-recompute planning (CacheBlend-style)
+│   ├── valkey_backend.py     # remote Valkey storage (SWB2 binary framing + EX TTL)
+│   ├── valkey_client.py      # minimal thread-safe stdlib RESP2 client (with SCAN)
+│   ├── connector.py          # KVResumeManager (batch resume/store/lifecycle)
+│   ├── config.py             # ServerConfig / ClientConfig (with validation)
 │   └── vllm_adapter.py       # vLLM shim (UNVERIFIED, see file docstring)
 └── tests/
     ├── test_storage.py       # store + session index
@@ -350,7 +542,11 @@ sapwood/
     ├── test_retrieval.py     # block selection policy
     ├── test_assembly.py      # window assembly + lexical scoring
     ├── test_cacheblend.py    # selective-recompute planning
-    └── test_valkey.py        # Valkey backend + RESP2 framing
+    ├── test_valkey.py        # Valkey backend + RESP2 framing
+    ├── test_adapter.py       # vLLM connector unit/harness tests
+    ├── test_regressions.py   # concurrency, validation, protocol & adapter regressions
+    ├── test_features.py      # batch verbs, CRC32, orphan GC, LRU/TTL eviction, BM25
+    └── test_security.py      # TLS, mTLS, token auth, CLI healthcheck & SIGTERM
 ```
 
 ## On going beyond the max context window
@@ -368,18 +564,19 @@ engine (vLLM) does the actual recompute, ideally with a model-supplied
 ## Roadmap / open questions
 
 1. ~~Wire `vllm_adapter.py`~~ — done against vLLM 0.34.0rc1 (scheduler/
-   worker sides, store/load paths). Still **unverified** — needs an actual
-   engine run against the Inkling 2 Mini model in the target container
-   (see `docs/CONTAINER-RUNBOOK.md` for the runbook, with the looped-model
-   mismatch flagged as the first gate).
+   worker sides, store/load paths, batch verbs, TLS/auth). Still
+   **unverified** — needs an actual engine run against the Inkling 2 Mini
+   model in the target container (see `docs/CONTAINER-RUNBOOK.md` for the
+   runbook, with the looped-model mismatch flagged as the first gate).
 2. Plug a real semantic relevance scorer into the assembly path (`scorer=`
    argument to `assemble_window` / `BlockSelectionPolicy.scorer`) — the
-   current relevance is lexical only.
-3. Serializer for the model's KV layout so stored bytes are directly
-   loadable by vLLM (currently opaque payloads).
+   built-in scorers (`jaccard` and `bm25`) are lexical only.
+3. Verify the page serializer / rehydration layout in `vllm_adapter.py`
+   against a real vLLM engine and target model tensors.
 4. Multi-process / multi-owner safety for the disk store (today: single
-   server owns it).
-5. Branching/forking sessions, and TTL-based eviction.
+   server owns it; use `--backend valkey` for shared access across nodes).
+5. Branching/forking sessions (~~TTL/LRU eviction, orphan GC, and TLS/auth~~
+   are now implemented).
 6. System-prompt/anchor pinning via stable ids (currently by block id).
 
 ## License

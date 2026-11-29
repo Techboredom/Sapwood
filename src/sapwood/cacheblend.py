@@ -15,7 +15,8 @@ itself:
 
 * a kept block is stale if the block immediately before it in the window does
   **not** end exactly where it starts (a gap = skipped prefix context that the
-  block's hidden states were computed against);
+  block's hidden states were computed against); optionally (``cumulative=True``)
+  skipped prefix tokens propagate downstream across all subsequent blocks;
 * the first kept block is the assumed base of the replayed context (staleness 0);
 * pinned anchors (system prompt / ground truth) are trusted and never
   recomputed — staleness 0 by definition.
@@ -73,6 +74,7 @@ def compute_reuse_plan(
     recompute_fraction: float = 0.15,
     pinned: Iterable[str] | None = None,
     staleness_fn: Callable[[dict, dict | None], float] | None = None,
+    cumulative: bool = False,
 ) -> ReusePlan:
     """Decide which blocks to recompute vs reuse as-is.
 
@@ -86,7 +88,10 @@ def compute_reuse_plan(
             model statistics). Set to 0 to disable recompute entirely.
         pinned:          block ids trusted as-is (never recomputed).
         staleness_fn:    optional fully-custom ``(block, prev_block_or_none) -> float``
-                        staleness scorer. Default: gap-token proxy.
+                         staleness scorer. Default: gap-token proxy.
+        cumulative:      if True, accumulate skipped-prefix gap tokens across all
+                         blocks downstream of a gap (reflecting causal prefix
+                         dependence); default False scores immediate local gap.
 
     Returns:
         A :class:`ReusePlan` (ordered oldest-first within each bucket).
@@ -96,6 +101,7 @@ def compute_reuse_plan(
 
     # --- staleness per block ---
     staleness: dict[str, float] = {}
+    cumulative_gap = 0
     for i, b in enumerate(ordered):
         if b["block_id"] in pinned_ids:
             staleness[b["block_id"]] = 0.0
@@ -108,8 +114,9 @@ def compute_reuse_plan(
         if staleness_fn is not None:
             staleness[b["block_id"]] = float(staleness_fn(b, prev))
             continue
-        gap = b.get("start_pos", 0) - (prev.get("start_pos", 0) + prev.get("token_count", 0))
-        staleness[b["block_id"]] = float(max(0, gap))
+        gap = max(0, b.get("start_pos", 0) - (prev.get("start_pos", 0) + prev.get("token_count", 0)))
+        cumulative_gap += gap
+        staleness[b["block_id"]] = float(cumulative_gap if cumulative else gap)
 
     # --- select blocks to recompute, most-stale first, within the budget ---
     total_window_tokens = sum(b.get("token_count", 0) for b in ordered)
@@ -124,12 +131,12 @@ def compute_reuse_plan(
     if recompute_fraction > 0:
         for b in stale:
             blk_tokens = b.get("token_count", 0)
-            if recompute_tokens == 0 or recompute_tokens + blk_tokens <= budget:
+            if not recompute or recompute_tokens + blk_tokens <= budget:
                 recompute.append(b)
                 recompute_ids.add(b["block_id"])
                 recompute_tokens += blk_tokens
             else:
-                break
+                continue
 
     recompute.sort(key=lambda b: b.get("start_pos", 0))
     reusable = [b for b in ordered if b["block_id"] not in recompute_ids]

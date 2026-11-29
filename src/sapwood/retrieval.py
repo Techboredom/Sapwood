@@ -8,18 +8,21 @@ Two layers:
 * ``BlockSelectionPolicy`` — the simple recency/pinned default (back-compatible
   with earlier call sites and tests).
 * ``assemble_window`` — the full RAG-style path: given a query (and a budget),
-  score every stored block by lexical relevance to the query plus a recency
-  bonus, force-include pinned anchors, greedily fill the window budget, and
-  return the selected blocks **in position order** so the model receives a
-  coherent, ordered context.
+  score every stored block by lexical relevance to the query (Jaccard overlap
+  or Okapi BM25/IDF token weighting) plus a recency bonus, force-include
+  pinned anchors, greedily fill the window budget, and return the selected
+  blocks **in position order** so the model receives a coherent, ordered
+  context.
 
-Relevance is **lexical** (token-overlap) — a semantic embedding scorer can be
-plugged in via the ``scorer`` argument. The disk store persists each block's
-token IDs (``tokens`` in the meta sidecar) for this purpose.
+Relevance is **lexical** (token-overlap or BM25/IDF) — a semantic embedding
+scorer can be plugged in via the ``scorer`` argument. The disk store persists
+each block's token IDs (``tokens`` in the meta sidecar) for this purpose.
 """
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from typing import Callable, Iterable, Optional
 
 
@@ -56,44 +59,36 @@ class BlockSelectionPolicy:
             by_id.setdefault(b["block_id"], b)
         selected = list(by_id.values())
         selected.sort(key=lambda b: b.get("start_pos", 0))
-        if len(selected) > self.max_blocks + len(self.pinned):
-            pinned_ids = {b["block_id"] for b in pinned}
-            recency_only = [b for b in selected if b["block_id"] not in pinned_ids]
-            recency_only = recency_only[-self.max_blocks:]
-            selected = sorted(pinned + recency_only, key=lambda b: b.get("start_pos", 0))
         return selected
 
     def _select_by_score(self, session: dict) -> list[dict]:
         blocks = list(session.get("blocks", []))
-        scored = sorted(blocks, key=lambda b: self.scorer(b), reverse=True)
-        chosen = scored[: self.max_blocks]
         pinned = self._pinned_descs(session)
-        by_id: dict[str, dict] = {}
-        for b in pinned:
-            by_id[b["block_id"]] = b
-        for b in chosen:
-            by_id.setdefault(b["block_id"], b)
-        selected = list(by_id.values())
+        pinned_ids = {b["block_id"] for b in pinned}
+        non_pinned = [b for b in blocks if b["block_id"] not in pinned_ids]
+        scored = sorted(non_pinned, key=lambda b: self.scorer(b), reverse=True)
+        chosen = scored[: self.max_blocks]
+        selected = pinned + chosen
         selected.sort(key=lambda b: b.get("start_pos", 0))
         return selected
 
 
 def recency_scorer(anchor_pos: int = 0) -> Callable[[dict], float]:
     """A simple, deterministic default scorer: block value increases with
-    absolute position (later blocks score higher)."""
+    position relative to ``anchor_pos`` (later blocks score higher)."""
     def scorer(block: dict) -> float:
-        return float(block.get("start_pos", 0))
+        return float(block.get("start_pos", 0) - anchor_pos)
     return scorer
 
 
 # ---------------------------------------------------------------------------
-# Semantic / lexical scorer
+# Semantic / lexical scorers (Jaccard + Okapi BM25/IDF)
 # ---------------------------------------------------------------------------
 
 def token_jaccard(block_tokens: Iterable[int], query_tokens: Iterable[int]) -> float:
     """Jaccard overlap between a block's token set and the query's token set."""
-    a = set(block_tokens)
-    b = set(query_tokens)
+    a = block_tokens if isinstance(block_tokens, (set, frozenset)) else set(block_tokens)
+    b = query_tokens if isinstance(query_tokens, (set, frozenset)) else set(query_tokens)
     if not a or not b:
         return 0.0
     inter = len(a & b)
@@ -102,7 +97,7 @@ def token_jaccard(block_tokens: Iterable[int], query_tokens: Iterable[int]) -> f
 
 
 def block_tokens(block: dict) -> list[int]:
-    """Tokens stored on a block descriptor (0/1 if unknown)."""
+    """Tokens stored on a block descriptor (empty if unknown)."""
     return list(block.get("tokens") or [])
 
 
@@ -127,6 +122,98 @@ def combined_score(block: dict, query_tokens: Iterable[int], ref_pos: int,
     return relw * token_overlap_score(block, query_tokens) + recw * recency_bonus(block, ref_pos)
 
 
+def compute_idf(blocks: Iterable[dict]) -> dict[int, float]:
+    """Compute Okapi BM25 smoothed inverse document frequency over block token IDs.
+
+    Common tokens (punctuation, whitespace, stopwords) that appear in almost
+    every block receive low IDF weight, while rare entity/topic tokens receive
+    high weight.
+    """
+    block_list = list(blocks)
+    n_docs = len(block_list)
+    if n_docs == 0:
+        return {}
+    df: Counter[int] = Counter()
+    for b in block_list:
+        for tok in set(block_tokens(b)):
+            df[tok] += 1
+    return {
+        tok: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+        for tok, freq in df.items()
+    }
+
+
+def bm25_score(
+    block_toks: Iterable[int],
+    query_tokens: Iterable[int],
+    idf: dict[int, float],
+    avg_dl: float,
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> float:
+    """Okapi BM25 score of a single block's token sequence against ``query_tokens``."""
+    toks = list(block_toks)
+    dl = len(toks)
+    if dl == 0 or avg_dl <= 0:
+        return 0.0
+    tf = Counter(toks)
+    norm = k1 * (1.0 - b + b * (dl / avg_dl))
+    score = 0.0
+    for q in query_tokens:
+        freq = tf.get(q, 0)
+        if freq == 0:
+            continue
+        tok_idf = idf.get(q, 0.0)
+        score += tok_idf * ((freq * (k1 + 1.0)) / (freq + norm))
+    return score
+
+
+def bm25_scorer(
+    session: dict,
+    query_tokens: Iterable[int],
+    *,
+    weights: tuple[float, float] = (1.0, 0.25),
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> Callable[[dict], float]:
+    """Build an IDF-weighted BM25 + recency scorer for a session's blocks.
+
+    Precomputes corpus IDF and average block length once across the session,
+    and normalizes BM25 scores into ``[0, 1]`` (dividing by the session max)
+    so ``weights=(relevance_weight, recency_weight)`` behaves consistently
+    with :func:`combined_score`.
+    """
+    blocks = list(session.get("blocks", []))
+    q_list = list(query_tokens)
+    idf = compute_idf(blocks)
+    lengths = [len(block_tokens(blk)) for blk in blocks]
+    avg_dl = (sum(lengths) / len(lengths)) if lengths else 0.0
+    ref_pos = max((blk.get("start_pos", 0) for blk in blocks), default=0)
+    relw, recw = weights
+
+    raw_scores: dict[int, float] = {}
+    max_raw = 0.0
+    if q_list and avg_dl > 0:
+        for blk in blocks:
+            s = bm25_score(block_tokens(blk), q_list, idf, avg_dl, k1=k1, b=b)
+            raw_scores[id(blk)] = s
+            if s > max_raw:
+                max_raw = s
+
+    def scorer(blk: dict) -> float:
+        if id(blk) in raw_scores:
+            raw = raw_scores[id(blk)]
+        elif q_list and avg_dl > 0:
+            raw = bm25_score(block_tokens(blk), q_list, idf, avg_dl, k1=k1, b=b)
+        else:
+            raw = 0.0
+        rel = (raw / max_raw) if max_raw > 0 else 0.0
+        return relw * rel + recw * recency_bonus(blk, ref_pos)
+
+    return scorer
+
+
 # ---------------------------------------------------------------------------
 # Window assembly
 # ---------------------------------------------------------------------------
@@ -141,18 +228,20 @@ def assemble_window(
     anchor_blocks: Iterable[str] | None = None,
     weights: tuple[float, float] = (1.0, 0.25),
     scorer: Optional[Callable[[dict], float]] = None,
+    relevance_mode: str = "jaccard",
 ) -> list[dict]:
     """Assemble the hot window for a turn.
 
     Args:
-        session:       the session record (with ``blocks`` list).
-        query_tokens:  token IDs of the current query (for lexical scoring).
-        max_blocks:    hard cap on number of blocks in the window.
-        max_tokens:    hard cap on total tokens in the window (optional).
-        pinned:        block ids that are always kept (anchors / system prompt).
-        anchor_blocks: alias for pinned — system-prompt / anchor blocks.
-        weights:       (relevance, recency) weights.
-        scorer:        optional fully-custom scoring function ``block -> float``.
+        session:        the session record (with ``blocks`` list).
+        query_tokens:   token IDs of the current query (for lexical scoring).
+        max_blocks:     hard cap on number of non-pinned blocks in the window.
+        max_tokens:     hard cap on total tokens in the window (optional).
+        pinned:         block ids that are always kept (anchors / system prompt).
+        anchor_blocks:  alias for pinned — system-prompt / anchor blocks.
+        weights:        (relevance, recency) weights.
+        scorer:         optional fully-custom scoring function ``block -> float``.
+        relevance_mode: ``"jaccard"`` (default) or ``"bm25"`` (IDF-weighted).
 
     Returns the selected blocks, ordered oldest-first (position order).
     """
@@ -162,11 +251,19 @@ def assemble_window(
 
     pinned_ids = set(pinned or []) | set(anchor_blocks or [])
     ref_pos = max((b.get("start_pos", 0) for b in blocks), default=0)
+    # Materialize once so generator/iterator query_tokens are not exhausted on block 0.
+    q_list = list(query_tokens) if query_tokens is not None else []
+    query_set: frozenset[int] = frozenset(q_list)
 
-    def score_fn(b):
-        if scorer is not None:
-            return scorer(b)
-        return combined_score(b, query_tokens or [], ref_pos, weights)
+    if scorer is not None:
+        score_fn = scorer
+    elif relevance_mode == "bm25":
+        score_fn = bm25_scorer({"blocks": blocks}, q_list, weights=weights)
+    elif relevance_mode == "jaccard":
+        def score_fn(b: dict) -> float:
+            return combined_score(b, query_set, ref_pos, weights)
+    else:
+        raise ValueError(f"unsupported relevance_mode: {relevance_mode!r}")
 
     # Force-include pinned anchors regardless of score
     forced = [b for b in blocks if b.get("block_id") in pinned_ids]

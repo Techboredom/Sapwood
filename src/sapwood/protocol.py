@@ -1,4 +1,4 @@
-"""Length-prefixed framing over TCP.
+"""Length-prefixed framing over TCP (with optional TLS and token auth).
 
 Frame layout (all length prefixes big-endian uint32)::
 
@@ -15,21 +15,76 @@ from __future__ import annotations
 
 import json
 import socket
+import ssl
+import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .config import ClientConfig
 
 MAX_HEADER_BYTES = 64 * 1024
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MiB guard
+
+
+class AuthenticationError(RuntimeError):
+    """Raised when the cache server rejects missing or invalid credentials."""
+
+
+def build_server_ssl_context(
+    certfile: str,
+    keyfile: str | None = None,
+    *,
+    cafile: str | None = None,
+    require_client_cert: bool = False,
+) -> ssl.SSLContext:
+    """Build a hardened TLS >= 1.2 server SSLContext."""
+    if not certfile:
+        raise ValueError("certfile is required for server TLS")
+    if require_client_cert and not cafile:
+        raise ValueError("cafile is required when require_client_cert=True")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    if cafile:
+        ctx.load_verify_locations(cafile=cafile)
+    if require_client_cert:
+        ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def build_client_ssl_context(
+    *,
+    cafile: str | None = None,
+    certfile: str | None = None,
+    keyfile: str | None = None,
+    insecure_skip_verify: bool = False,
+) -> ssl.SSLContext:
+    """Build a hardened TLS >= 1.2 client SSLContext."""
+    if keyfile and not certfile:
+        raise ValueError("keyfile requires certfile")
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=cafile)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if certfile:
+        ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    if insecure_skip_verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
 
 
 def read_exactly(sock: socket.socket, n: int) -> bytes | None:
     """Read exactly n bytes, or return None on EOF (clean or partial)."""
     if n == 0:
         return b""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(min(n - len(buf), 65536))
-        if not chunk:
+    buf = bytearray(n)
+    view = memoryview(buf)
+    pos = 0
+    while pos < n:
+        chunk_size = min(n - pos, 65536)
+        got = sock.recv_into(view[pos:pos + chunk_size])
+        if got == 0:
             return None
-        buf.extend(chunk)
+        pos += got
     return bytes(buf)
 
 
@@ -45,6 +100,8 @@ def recv_message(sock: socket.socket) -> tuple[dict, bytes] | None:
     if header_bytes is None:
         raise ConnectionError("connection closed mid-header")
     header = json.loads(header_bytes.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError("header must be a JSON object")
     payload_len_bytes = read_exactly(sock, 4)
     if payload_len_bytes is None:
         raise ConnectionError("connection closed mid-payload-len")
@@ -63,7 +120,10 @@ def send_message(sock: socket.socket, header: dict, payload: bytes = b"") -> Non
         raise ValueError("header too large")
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("payload too large")
-    sock.sendall(len(h).to_bytes(4, "big") + h + len(payload).to_bytes(4, "big") + payload)
+    # Send header + lengths first, then raw payload without copying multi-MiB buffers.
+    sock.sendall(len(h).to_bytes(4, "big") + h + len(payload).to_bytes(4, "big"))
+    if payload:
+        sock.sendall(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -71,30 +131,127 @@ def send_message(sock: socket.socket, header: dict, payload: bytes = b"") -> Non
 # ---------------------------------------------------------------------------
 
 class KVCacheClient:
-    """Thin synchronous client for the cache server.
+    """Thin synchronous, thread-safe client for the cache server.
 
     One connection carries one request at a time (no pipelining); each call
-    sends one frame and blocks for the reply. For a cache workload this is
-    fine and keeps the protocol simple and debuggable.
+    sends one frame and blocks for the reply. Batch verbs (``exists_blocks``,
+    ``load_blocks``) carry multiple block lookups or payloads in a single
+    round-trip. Supports optional TLS (including mTLS) and shared-secret
+    ``auth`` handshake on connect. On any transport error or timeout the
+    socket is closed so the next call reconnects cleanly rather than reusing
+    a desynchronized stream.
     """
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 7676, timeout: float = 60.0):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 7676,
+        timeout: float = 60.0,
+        *,
+        auth_token: str | None = None,
+        tls: bool = False,
+        tls_cafile: str | None = None,
+        tls_certfile: str | None = None,
+        tls_keyfile: str | None = None,
+        tls_server_hostname: str | None = None,
+        tls_insecure_skip_verify: bool = False,
+        ssl_context: ssl.SSLContext | None = None,
+    ):
+        if auth_token is not None and auth_token == "":
+            raise ValueError("auth_token must not be empty (use None to disable)")
+        if tls_keyfile and not tls_certfile:
+            raise ValueError("tls_keyfile requires tls_certfile")
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.auth_token = auth_token
+        self.tls = bool(
+            tls
+            or ssl_context is not None
+            or tls_cafile is not None
+            or tls_certfile is not None
+            or tls_insecure_skip_verify
+        )
+        self.tls_cafile = tls_cafile
+        self.tls_certfile = tls_certfile
+        self.tls_keyfile = tls_keyfile
+        self.tls_server_hostname = tls_server_hostname
+        self.tls_insecure_skip_verify = bool(tls_insecure_skip_verify)
+        self._ssl_context = ssl_context
         self._sock: socket.socket | None = None
+        self._lock = threading.RLock()
+
+    @classmethod
+    def from_config(cls, config: "ClientConfig") -> "KVCacheClient":
+        """Create a client from a :class:`sapwood.config.ClientConfig`."""
+        return cls(
+            host=config.host,
+            port=config.port,
+            timeout=config.timeout,
+            auth_token=config.auth_token,
+            tls=config.tls,
+            tls_cafile=config.tls_cafile,
+            tls_certfile=config.tls_certfile,
+            tls_keyfile=config.tls_keyfile,
+            tls_server_hostname=config.tls_server_hostname,
+            tls_insecure_skip_verify=config.tls_insecure_skip_verify,
+        )
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = build_client_ssl_context(
+                cafile=self.tls_cafile,
+                certfile=self.tls_certfile,
+                keyfile=self.tls_keyfile,
+                insecure_skip_verify=self.tls_insecure_skip_verify,
+            )
+        return self._ssl_context
 
     def connect(self) -> None:
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._sock.settimeout(self.timeout)
-        self._sock.connect((self.host, self.port))
+        with self._lock:
+            self.close()
+            raw = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            raw.settimeout(self.timeout)
+            try:
+                raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            sock: socket.socket = raw
+            if self.tls:
+                try:
+                    ctx = self._get_ssl_context()
+                    server_hostname = self.tls_server_hostname or self.host
+                    sock = ctx.wrap_socket(raw, server_hostname=server_hostname)
+                except BaseException:
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
+                    raise
+            self._sock = sock
+            if self.auth_token is not None:
+                try:
+                    send_message(sock, {"type": "auth", "token": self.auth_token})
+                    reply = recv_message(sock)
+                except BaseException:
+                    self.close()
+                    raise
+                if reply is None:
+                    self.close()
+                    raise AuthenticationError("server closed connection during authentication")
+                resp_header, _ = reply
+                if resp_header.get("type") != "auth_ok":
+                    self.close()
+                    msg = resp_header.get("message", "authentication failed")
+                    raise AuthenticationError(msg)
 
     def close(self) -> None:
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            finally:
-                self._sock = None
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                finally:
+                    self._sock = None
 
     def __enter__(self) -> "KVCacheClient":
         self.connect()
@@ -109,15 +266,25 @@ class KVCacheClient:
         return self._sock  # type: ignore[return-value]
 
     def _request(self, header: dict, payload: bytes = b"") -> tuple[dict, bytes]:
-        sock = self._ensure()
-        send_message(sock, header, payload)
-        reply = recv_message(sock)
-        if reply is None:
-            raise ConnectionError("server closed the connection")
-        resp_header, resp_payload = reply
-        if resp_header.get("type") == "error":
-            raise RuntimeError(resp_header.get("message", "server error"))
-        return resp_header, resp_payload
+        with self._lock:
+            sock = self._ensure()
+            try:
+                send_message(sock, header, payload)
+                reply = recv_message(sock)
+            except BaseException:
+                self.close()
+                raise
+            if reply is None:
+                self.close()
+                raise ConnectionError("server closed the connection")
+            resp_header, resp_payload = reply
+            if resp_header.get("type") == "error":
+                msg = resp_header.get("message", "server error")
+                if resp_header.get("code") == "unauthorized":
+                    self.close()
+                    raise AuthenticationError(msg)
+                raise RuntimeError(msg)
+            return resp_header, resp_payload
 
     # control / lifecycle
     def ping(self) -> bool:
@@ -126,12 +293,14 @@ class KVCacheClient:
 
     def create_session(self, model_id: str, session_id: str | None = None,
                        title: str | None = None) -> dict:
-        h = {"type": "session_create", "model_id": model_id}
+        h: dict = {"type": "session_create", "model_id": model_id}
         if session_id:
             h["session_id"] = session_id
         if title:
             h["title"] = title
         resp, _ = self._request(h)
+        if resp.get("status") == "error":
+            raise RuntimeError(resp.get("message", "create_session failed"))
         return resp.get("session") or {}
 
     def get_session(self, session_id: str) -> dict:
@@ -139,7 +308,7 @@ class KVCacheClient:
         return resp.get("session") or {}
 
     def list_sessions(self, model_id: str | None = None, state: str | None = None) -> list[dict]:
-        h = {"type": "session_list"}
+        h: dict = {"type": "session_list"}
         if model_id:
             h["model_id"] = model_id
         if state:
@@ -156,18 +325,59 @@ class KVCacheClient:
         resp, _ = self._request({"type": "session_delete", "session_id": session_id})
         return resp.get("status") == "ok"
 
+    # maintenance / lifecycle
+    def gc_orphans(self) -> dict:
+        resp, _ = self._request({"type": "gc_orphans"})
+        return {
+            "deleted_blocks": int(resp.get("deleted_blocks", 0)),
+            "freed_bytes": int(resp.get("freed_bytes", 0)),
+            "retained_blocks": int(resp.get("retained_blocks", 0)),
+        }
+
+    def evict(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_age_seconds: float | None = None,
+        protected_ids: list[str] | None = None,
+    ) -> dict:
+        h: dict = {"type": "evict"}
+        if max_bytes is not None:
+            h["max_bytes"] = int(max_bytes)
+        if max_age_seconds is not None:
+            h["max_age_seconds"] = float(max_age_seconds)
+        if protected_ids:
+            h["protected_ids"] = list(protected_ids)
+        resp, _ = self._request(h)
+        return {
+            "deleted_blocks": int(resp.get("deleted_blocks", 0)),
+            "freed_bytes": int(resp.get("freed_bytes", 0)),
+            "remaining_bytes": int(resp.get("remaining_bytes", 0)),
+        }
+
     # blocks
     def exists_block(self, block_id: str, model_id: str | None = None) -> bool:
-        h = {"type": "exists", "block_id": block_id}
+        h: dict = {"type": "exists", "block_id": block_id}
         if model_id:
             h["model_id"] = model_id
         resp, _ = self._request(h)
         return bool(resp.get("found"))
 
+    def exists_blocks(self, block_ids: list[str], model_id: str | None = None) -> dict[str, bool]:
+        """Batch existence check in a single round-trip."""
+        if not block_ids:
+            return {}
+        h: dict = {"type": "exists_blocks", "block_ids": list(block_ids)}
+        if model_id:
+            h["model_id"] = model_id
+        resp, _ = self._request(h)
+        found = resp.get("found") or {}
+        return {bid: bool(found.get(bid, False)) for bid in block_ids}
+
     def store_block(self, *, block_id: str, model_id: str, start_pos: int, kind: str,
                     token_hash: str, token_count: int, session_id: str | None,
-                    payload: bytes, tokens: list | None = None) -> dict:
-        h = {
+                    payload: bytes, tokens: list[int] | None = None) -> dict:
+        h: dict = {
             "type": "store_block",
             "block_id": block_id,
             "model_id": model_id,
@@ -184,7 +394,7 @@ class KVCacheClient:
         return resp
 
     def load_block(self, block_id: str, model_id: str | None = None) -> tuple[dict, bytes]:
-        h = {"type": "load_block", "block_id": block_id}
+        h: dict = {"type": "load_block", "block_id": block_id}
         if model_id:
             h["model_id"] = model_id
         resp, payload = self._request(h)
@@ -193,8 +403,52 @@ class KVCacheClient:
             return {}, b""
         return resp, payload
 
+    def load_blocks(
+        self,
+        block_ids: list[str],
+        model_id: str | None = None,
+    ) -> dict[str, tuple[dict, bytes]]:
+        """Batch-load multiple blocks in a single round-trip (auto-chunking if
+        the combined payloads exceed ``MAX_PAYLOAD_BYTES``).
+
+        Returns a dict mapping each found ``block_id`` to ``(meta, payload)``
+        in the order requested.
+        """
+        if not block_ids:
+            return {}
+        out: dict[str, tuple[dict, bytes]] = {}
+        remaining = list(block_ids)
+        while remaining:
+            h: dict = {"type": "load_blocks", "block_ids": remaining}
+            if model_id:
+                h["model_id"] = model_id
+            resp, blob = self._request(h)
+            deferred: list[str] = []
+            progressed = False
+            for entry in resp.get("blocks") or []:
+                bid = entry.get("block_id")
+                if not bid:
+                    continue
+                if entry.get("deferred"):
+                    deferred.append(bid)
+                    continue
+                progressed = True
+                if not entry.get("found"):
+                    continue
+                off = int(entry.get("offset", 0))
+                length = int(entry.get("length", 0))
+                meta = {k: v for k, v in entry.items() if k not in ("offset", "length")}
+                out[bid] = (meta, blob[off:off + length])
+            if not deferred:
+                break
+            if not progressed:
+                # Single block exceeded MAX_PAYLOAD_BYTES; avoid infinite loop
+                break
+            remaining = deferred
+        return out
+
     def delete_block(self, block_id: str, model_id: str | None = None) -> bool:
-        h = {"type": "delete_block", "block_id": block_id}
+        h: dict = {"type": "delete_block", "block_id": block_id}
         if model_id:
             h["model_id"] = model_id
         resp, _ = self._request(h)

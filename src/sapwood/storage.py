@@ -4,8 +4,9 @@ Storage model
 -------------
 A *block* is one KV-cache chunk for a single conversation, produced by vLLM.
 Blocks are addressed by a stable logical identity (model + absolute start
-position + hash of the block's token IDs + kind), not by the raw bytes, so the
-same logical block computed in two different runs dedupes to one entry.
+position + chained prefix hash of the token IDs up to and including this block
++ kind), not by the raw bytes, so the same logical block computed in two
+different runs dedupes to one entry.
 
 Layout under ``<root>/``::
 
@@ -13,18 +14,30 @@ Layout under ``<root>/``::
     blocks/<model_slug>/<block_id[:2]>/<block_id>.meta.json
     sessions/<session_id>.json
 
-Writes are atomic (temp file + rename). Concurrency is expected to be handled by
-the serving process (a single server owns the disk); this module is not itself
-multi-process-safe.
+Writes are atomic (unique temp file + ``os.replace``), checksummed with CRC32,
+and thread-safe within a single process via per-store locks. Multi-process
+access should go through a single ``CacheServer`` instance (or use the Valkey
+backend).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
+import secrets
+import tempfile
+import threading
 import time
+import zlib
 from pathlib import Path
+
+log = logging.getLogger("sapwood.storage")
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_BLOCK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class StorageError(Exception):
@@ -35,6 +48,10 @@ class BlockNotFoundError(StorageError):
     pass
 
 
+class BlockCorruptedError(StorageError):
+    """Raised when a loaded block fails size or CRC32 integrity verification."""
+
+
 class SessionNotFoundError(StorageError):
     pass
 
@@ -43,27 +60,75 @@ def utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def payload_crc32(payload: bytes) -> int:
+    """Unsigned 32-bit CRC32 checksum for a block payload."""
+    return zlib.crc32(payload) & 0xFFFFFFFF
+
+
+def verify_payload_integrity(meta: dict, payload: bytes, block_id: str = "") -> None:
+    """Verify size_bytes and crc32 when present in metadata."""
+    expected_size = meta.get("size_bytes")
+    if expected_size is not None and len(payload) != int(expected_size):
+        raise BlockCorruptedError(
+            f"block {block_id or meta.get('block_id', '?')}: "
+            f"size mismatch (expected {expected_size}, got {len(payload)})"
+        )
+    expected_crc = meta.get("crc32")
+    if expected_crc is not None:
+        actual_crc = payload_crc32(payload)
+        if actual_crc != int(expected_crc):
+            raise BlockCorruptedError(
+                f"block {block_id or meta.get('block_id', '?')}: "
+                f"crc32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            )
+
+
 def model_slug(model_id: str) -> str:
     """Filesystem-safe slug for a model id."""
-    slug = "".join(c if (c.isalnum() or c in "._-") else "_" for c in model_id)
+    slug = "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(model_id))
     return slug.strip("._") or "unknown"
 
 
 def validate_session_id(session_id: str) -> str:
-    """Return a clean session id, or raise SessionNotFoundError.
+    """Validate and return a clean session id, or raise SessionNotFoundError.
 
-    Shared by the disk and Valkey backends: only clean ids, no "..", no path
-    separators — keeps session ids usable in key schemes and filenames alike.
+    Shared by the disk and Valkey backends: rejects any path separators,
+    ``..``, glob metacharacters, or out-of-range characters rather than
+    silently stripping them.
     """
-    import re
-    safe = "".join(c for c in session_id if c.isalnum() or c in "._-")
-    if not safe or ".." in safe or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", safe):
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or ".." in session_id
+        or not _SESSION_ID_RE.fullmatch(session_id)
+    ):
         raise SessionNotFoundError(f"invalid session id: {session_id!r}")
-    return safe
+    return session_id
+
+
+def validate_block_id(block_id: str) -> str:
+    """Validate and return a clean block id, or raise BlockNotFoundError.
+
+    Prevents path traversal on disk (``..``, ``/``, ``\\``) and glob injection
+    on Valkey (``*``, ``?``, ``[``).
+    """
+    if (
+        not isinstance(block_id, str)
+        or not block_id
+        or ".." in block_id
+        or not _BLOCK_ID_RE.fullmatch(block_id)
+    ):
+        raise BlockNotFoundError(f"invalid block id: {block_id!r}")
+    return block_id
 
 
 def block_id_for(model_id: str, start_pos: int, token_hash: str, kind: str) -> str:
-    """Stable logical identity for a KV block."""
+    """Stable logical identity for a KV block.
+
+    Note: for causal KV caches, ``token_hash`` MUST be a chained prefix hash
+    (covering all tokens from position 0 through the end of this block, as
+    vLLM's ``block_hash`` is), not a hash of only the block's local tokens.
+    """
     h = hashlib.sha256()
     h.update(model_id.encode("utf-8"))
     h.update(b"\x1f")
@@ -76,9 +141,25 @@ def block_id_for(model_id: str, start_pos: int, token_hash: str, kind: str) -> s
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}.{int(time.time()*1000)}")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    """Write ``data`` to ``path`` atomically via a unique same-directory temp file."""
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.tmp.",
+            dir=str(path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class BlockStore:
@@ -87,87 +168,204 @@ class BlockStore:
     def __init__(self, root: str | os.PathLike):
         self.root = Path(root)
         (self.root / "blocks").mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
 
-    def _block_paths(self, model_id: str, block_id: str):
+    def _block_paths(self, model_id: str, block_id: str) -> tuple[Path, Path]:
+        safe_id = validate_block_id(block_id)
         slug = model_slug(model_id)
-        shard = block_id[:2]
+        shard = safe_id[:2]
         folder = self.root / "blocks" / slug / shard
-        return folder / f"{block_id}.bin", folder / f"{block_id}.meta.json"
+        return folder / f"{safe_id}.bin", folder / f"{safe_id}.meta.json"
+
+    def _find_block_paths(self, block_id: str, model_id: str | None = None) -> tuple[Path, Path]:
+        safe_id = validate_block_id(block_id)
+        if model_id is not None:
+            bin_path, meta_path = self._block_paths(model_id, safe_id)
+            if bin_path.is_file() and meta_path.is_file():
+                return bin_path, meta_path
+            raise BlockNotFoundError(safe_id)
+        shard = safe_id[:2]
+        for slug_dir in (self.root / "blocks").iterdir():
+            if not slug_dir.is_dir():
+                continue
+            shard_dir = slug_dir / shard
+            if not shard_dir.is_dir():
+                continue
+            bin_path = shard_dir / f"{safe_id}.bin"
+            meta_path = shard_dir / f"{safe_id}.meta.json"
+            if bin_path.is_file() and meta_path.is_file():
+                return bin_path, meta_path
+        raise BlockNotFoundError(safe_id)
 
     def store(self, *, block_id: str, model_id: str, start_pos: int, kind: str,
               token_hash: str, token_count: int, payload: bytes,
-              tokens: list | None = None) -> dict:
-        meta = {
-            "block_id": block_id,
+              tokens: list[int] | None = None) -> dict:
+        safe_id = validate_block_id(block_id)
+        meta: dict = {
+            "block_id": safe_id,
             "model_id": model_id,
             "start_pos": int(start_pos),
             "kind": str(kind),
             "token_hash": str(token_hash),
             "token_count": int(token_count),
             "size_bytes": len(payload),
+            "crc32": payload_crc32(payload),
             "created_at": utc_now(),
         }
         if tokens is not None:
             meta["tokens"] = [int(t) for t in tokens]
-        bin_path, meta_path = self._block_paths(model_id, block_id)
-        meta_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(bin_path, payload)
-        _atomic_write(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
+        bin_path, meta_path = self._block_paths(model_id, safe_id)
+        with self._lock:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write(bin_path, payload)
+            _atomic_write(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
         return meta
 
     def load(self, block_id: str, model_id: str | None = None) -> tuple[dict, bytes]:
-        # Without a model id we can't know which shard to look in; require it.
-        if model_id is None:
-            # search all shards under blocks/
-            for slug_dir in (self.root / "blocks").glob("*"):
-                if not slug_dir.is_dir():
-                    continue
-                for shard_dir in slug_dir.glob("*"):
-                    if not shard_dir.is_dir():
-                        continue
-                    bin_path = shard_dir / f"{block_id}.bin"
-                    meta_path = shard_dir / f"{block_id}.meta.json"
-                    if bin_path.is_file():
-                        return json.loads(meta_path.read_text("utf-8")), bin_path.read_bytes()
-            raise BlockNotFoundError(block_id)
-        bin_path, meta_path = self._block_paths(model_id, block_id)
-        if not bin_path.is_file():
-            raise BlockNotFoundError(block_id)
-        return json.loads(meta_path.read_text("utf-8")), bin_path.read_bytes()
+        with self._lock:
+            bin_path, meta_path = self._find_block_paths(block_id, model_id)
+            try:
+                meta = json.loads(meta_path.read_text("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise BlockCorruptedError(f"block {block_id}: corrupt metadata: {e}") from e
+            payload = bin_path.read_bytes()
+            verify_payload_integrity(meta, payload, block_id)
+            # Touch mtime for LRU tracking (best-effort)
+            try:
+                os.utime(bin_path, None)
+            except OSError:
+                pass
+            return meta, payload
 
     def exists(self, block_id: str, model_id: str | None = None) -> bool:
-        try:
-            self.load(block_id, model_id)
-            return True
-        except BlockNotFoundError:
-            return False
+        with self._lock:
+            try:
+                self._find_block_paths(block_id, model_id)
+                return True
+            except BlockNotFoundError:
+                return False
 
     def delete(self, block_id: str, model_id: str | None = None) -> bool:
         try:
-            bin_path, meta_path = self._block_paths(model_id, block_id) if model_id else (None, None)
-            if model_id:
+            safe_id = validate_block_id(block_id)
+        except BlockNotFoundError:
+            return False
+        with self._lock:
+            if model_id is not None:
+                bin_path, meta_path = self._block_paths(model_id, safe_id)
                 removed = False
                 for p in (bin_path, meta_path):
                     if p.is_file():
-                        p.unlink(); removed = True
+                        p.unlink(missing_ok=True)
+                        removed = True
                 return removed
-            # search all shards
             removed = False
-            for slug_dir in (self.root / "blocks").glob("*"):
+            shard = safe_id[:2]
+            for slug_dir in (self.root / "blocks").iterdir():
                 if not slug_dir.is_dir():
                     continue
-                for shard_dir in slug_dir.glob("*"):
-                    for suffix in (".bin", ".meta.json"):
-                        p = shard_dir / f"{block_id}{suffix}"
-                        if p.is_file():
-                            p.unlink(); removed = True
+                shard_dir = slug_dir / shard
+                if not shard_dir.is_dir():
+                    continue
+                for suffix in (".bin", ".meta.json"):
+                    p = shard_dir / f"{safe_id}{suffix}"
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+                        removed = True
             return removed
-        except Exception:
-            return False
 
     def size_bytes(self, block_id: str, model_id: str | None = None) -> int:
-        meta, _ = self.load(block_id, model_id)
-        return int(meta["size_bytes"])
+        with self._lock:
+            bin_path, _ = self._find_block_paths(block_id, model_id)
+            return int(bin_path.stat().st_size)
+
+    def list_blocks(self, model_id: str | None = None) -> list[dict]:
+        """List stored blocks with size and last-access mtime (no payload reads)."""
+        entries: list[dict] = []
+        blocks_root = self.root / "blocks"
+        with self._lock:
+            if model_id is not None:
+                slug_dirs = [blocks_root / model_slug(model_id)]
+            else:
+                slug_dirs = [d for d in blocks_root.iterdir() if d.is_dir()]
+            for slug_dir in slug_dirs:
+                if not slug_dir.is_dir():
+                    continue
+                for shard_dir in slug_dir.iterdir():
+                    if not shard_dir.is_dir():
+                        continue
+                    for bin_path in shard_dir.glob("*.bin"):
+                        bid = bin_path.name[:-4]
+                        try:
+                            st = bin_path.stat()
+                        except OSError:
+                            continue
+                        entries.append({
+                            "block_id": bid,
+                            "model_slug": slug_dir.name,
+                            "size_bytes": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                            "bin_path": bin_path,
+                            "meta_path": shard_dir / f"{bid}.meta.json",
+                        })
+        return entries
+
+    def evict(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_age_seconds: float | None = None,
+        protected_ids: set[str] | None = None,
+        now: float | None = None,
+    ) -> dict:
+        """Evict expired (TTL) and/or least-recently-used blocks to meet ``max_bytes``.
+
+        Protected block IDs (if provided) are never evicted.
+        Returns ``{deleted_blocks, freed_bytes, remaining_bytes}``.
+        """
+        protected = set(protected_ids or ())
+        now_ts = time.time() if now is None else float(now)
+        deleted = 0
+        freed = 0
+
+        with self._lock:
+            entries = self.list_blocks()
+            kept: list[dict] = []
+
+            # Phase 1: TTL expiration
+            for e in entries:
+                if (
+                    max_age_seconds is not None
+                    and e["block_id"] not in protected
+                    and (now_ts - e["mtime"]) > max_age_seconds
+                ):
+                    e["bin_path"].unlink(missing_ok=True)
+                    e["meta_path"].unlink(missing_ok=True)
+                    deleted += 1
+                    freed += e["size_bytes"]
+                else:
+                    kept.append(e)
+
+            # Phase 2: LRU disk-quota eviction (oldest mtime first)
+            total_bytes = sum(e["size_bytes"] for e in kept)
+            if max_bytes is not None and total_bytes > max_bytes:
+                kept.sort(key=lambda e: e["mtime"])
+                for e in kept:
+                    if total_bytes <= max_bytes:
+                        break
+                    if e["block_id"] in protected:
+                        continue
+                    e["bin_path"].unlink(missing_ok=True)
+                    e["meta_path"].unlink(missing_ok=True)
+                    deleted += 1
+                    freed += e["size_bytes"]
+                    total_bytes -= e["size_bytes"]
+
+        return {
+            "deleted_blocks": deleted,
+            "freed_bytes": freed,
+            "remaining_bytes": total_bytes,
+        }
 
 
 class SessionIndex:
@@ -177,6 +375,7 @@ class SessionIndex:
         self.root = Path(root)
         self.sessions_dir = self.root / "sessions"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
 
     def _path(self, session_id: str) -> Path:
         safe = validate_session_id(session_id)
@@ -190,93 +389,135 @@ class SessionIndex:
 
     def _write(self, session: dict) -> None:
         session["updated_at"] = utc_now()
-        _atomic_write(self._path(session["session_id"]),
-                      json.dumps(session, indent=2).encode("utf-8"))
+        _atomic_write(
+            self._path(session["session_id"]),
+            json.dumps(session, indent=2).encode("utf-8"),
+        )
 
     def create(self, model_id: str, session_id: str | None = None,
                title: str | None = None) -> dict:
-        import secrets
         session_id = session_id or f"sess_{secrets.token_hex(8)}"
-        path = self._path(session_id)
-        if path.is_file():
-            raise StorageError(f"session already exists: {session_id}")
-        session = {
-            "session_id": session_id,
-            "model_id": model_id,
-            "title": title or session_id,
-            "created_at": utc_now(),
-            "updated_at": utc_now(),
-            "state": "active",
-            "total_tokens": 0,
-            "blocks": [],
-        }
-        _atomic_write(path, json.dumps(session, indent=2).encode("utf-8"))
-        return session
+        safe = validate_session_id(session_id)
+        with self._lock:
+            path = self._path(safe)
+            if path.is_file():
+                raise StorageError(f"session already exists: {safe}")
+            now = utc_now()
+            session = {
+                "session_id": safe,
+                "model_id": model_id,
+                "title": title or safe,
+                "created_at": now,
+                "updated_at": now,
+                "state": "active",
+                "total_tokens": 0,
+                "blocks": [],
+            }
+            _atomic_write(path, json.dumps(session, indent=2).encode("utf-8"))
+            return session
 
     def get(self, session_id: str) -> dict:
-        return self._read(session_id)
+        with self._lock:
+            return self._read(session_id)
 
     def list(self, model_id: str | None = None, state: str | None = None) -> list[dict]:
         out = []
-        for path in sorted(self.sessions_dir.glob("*.json")):
-            try:
-                s = json.loads(path.read_text("utf-8"))
-            except Exception:
-                continue
-            if model_id and s.get("model_id") != model_id:
-                continue
-            if state and s.get("state") != state:
-                continue
-            out.append(s)
+        with self._lock:
+            paths = sorted(self.sessions_dir.glob("*.json"))
+            for path in paths:
+                try:
+                    s = json.loads(path.read_text("utf-8"))
+                except Exception:
+                    log.warning("skipping unreadable session file: %s", path)
+                    continue
+                if model_id and s.get("model_id") != model_id:
+                    continue
+                if state and s.get("state") != state:
+                    continue
+                out.append(s)
         out.sort(key=lambda s: s.get("updated_at", ""), reverse=True)
         return out
 
     def append_block(self, session_id: str, block_descriptor: dict) -> dict:
-        s = self._read(session_id)
-        if any(b["block_id"] == block_descriptor["block_id"] for b in s["blocks"]):
-            return s  # idempotent
-        descriptor = {
-            "block_id": block_descriptor["block_id"],
-            "start_pos": int(block_descriptor["start_pos"]),
-            "token_count": int(block_descriptor.get("token_count", 0)),
-            "kind": str(block_descriptor.get("kind", "prefix")),
-            "created_at": utc_now(),
-        }
-        # carry the token IDs so the retrieval layer can score relevance
-        # without loading every block from disk
-        toks = block_descriptor.get("tokens")
-        if toks is not None:
-            descriptor["tokens"] = [int(t) for t in toks]
-        s["blocks"].append(descriptor)
-        s["total_tokens"] = sum(b["token_count"] for b in s["blocks"])
-        self._write(s)
-        return s
+        with self._lock:
+            s = self._read(session_id)
+            if any(b["block_id"] == block_descriptor["block_id"] for b in s["blocks"]):
+                return s  # idempotent
+            descriptor: dict = {
+                "block_id": block_descriptor["block_id"],
+                "start_pos": int(block_descriptor["start_pos"]),
+                "token_count": int(block_descriptor.get("token_count", 0)),
+                "kind": str(block_descriptor.get("kind", "prefix")),
+                "created_at": utc_now(),
+            }
+            # carry the token IDs so the retrieval layer can score relevance
+            # without loading every block from disk
+            toks = block_descriptor.get("tokens")
+            if toks is not None:
+                descriptor["tokens"] = [int(t) for t in toks]
+            s["blocks"].append(descriptor)
+            s["total_tokens"] = sum(b["token_count"] for b in s["blocks"])
+            self._write(s)
+            return s
 
     def update(self, session_id: str, **fields) -> dict:
-        s = self._read(session_id)
-        for k, v in fields.items():
-            if k in ("session_id", "blocks", "created_at"):
-                continue
-            s[k] = v
-        self._write(s)
-        return s
+        with self._lock:
+            s = self._read(session_id)
+            for k, v in fields.items():
+                if k in ("session_id", "blocks", "created_at"):
+                    continue
+                s[k] = v
+            self._write(s)
+            return s
 
     def delete(self, session_id: str) -> bool:
-        path = self._path(session_id)
-        if path.is_file():
-            path.unlink()
-            return True
-        return False
+        with self._lock:
+            path = self._path(session_id)
+            if path.is_file():
+                path.unlink(missing_ok=True)
+                return True
+            return False
 
     def summary(self, session_id: str) -> dict:
-        s = self._read(session_id)
-        total_blocks = len(s["blocks"])
+        s = self.get(session_id)
         return {
-            "session_id": session_id,
+            "session_id": s["session_id"],
             "model_id": s["model_id"],
             "state": s["state"],
             "total_tokens": s["total_tokens"],
-            "num_blocks": total_blocks,
+            "num_blocks": len(s["blocks"]),
             "created_at": s["created_at"],
             "updated_at": s["updated_at"],
         }
+
+
+def gc_orphans(store, sessions) -> dict:
+    """Delete blocks not referenced by any existing session.
+
+    Works with both ``BlockStore``/``SessionIndex`` and the Valkey equivalents.
+    Returns ``{deleted_blocks, freed_bytes, retained_blocks}``.
+    """
+    referenced: set[str] = set()
+    for sess in sessions.list():
+        for b in sess.get("blocks", []) or []:
+            bid = b.get("block_id")
+            if bid:
+                referenced.add(str(bid))
+
+    deleted = 0
+    freed = 0
+    retained = 0
+    for entry in store.list_blocks():
+        bid = entry["block_id"]
+        if bid in referenced:
+            retained += 1
+            continue
+        size = int(entry.get("size_bytes", 0))
+        if store.delete(bid, entry.get("model_id")):
+            deleted += 1
+            freed += size
+    return {
+        "deleted_blocks": deleted,
+        "freed_bytes": freed,
+        "retained_blocks": retained,
+    }

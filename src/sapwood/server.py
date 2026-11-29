@@ -4,35 +4,100 @@ Owns the disk store and serves the framed protocol to any number of
 clients (one thread per connection). Intended to be the single writer/reader
 for a given disk directory — run it once, point the vLLM connectors at it, and
 all instances share the same blocks and sessions.
+
+Supports optional TLS (including mTLS) and shared-secret token authentication.
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import logging
+import os
+import select
+import signal
 import socket
+import ssl
+import sys
 import threading
 
-from .protocol import recv_message, send_message
+from .protocol import (
+    MAX_PAYLOAD_BYTES,
+    KVCacheClient,
+    build_server_ssl_context,
+    recv_message,
+    send_message,
+)
 from .storage import (
+    BlockCorruptedError,
+    BlockNotFoundError,
     BlockStore,
     SessionIndex,
-    BlockNotFoundError,
     SessionNotFoundError,
     StorageError,
     block_id_for,
+    gc_orphans,
+    validate_block_id,
 )
-from .config import ServerConfig
+from .config import ServerConfig, resolve_auth_token
 
 log = logging.getLogger("sapwood.server")
+
+
+def _env_int(name: str, default: int | None) -> int | None:
+    val = os.environ.get(name)
+    if val is None or val == "":
+        return default
+    return int(val)
+
+
+def _env_float(name: str, default: float | None) -> float | None:
+    val = os.environ.get(name)
+    if val is None or val == "":
+        return default
+    return float(val)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name)
+    if val is None or val == "":
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _verify_token(provided: object, expected: str) -> bool:
+    if not isinstance(provided, str) or not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 class CacheService:
     """Request handler logic, decoupled from any transport so it is testable."""
 
-    def __init__(self, store: BlockStore, sessions: SessionIndex):
+    def __init__(
+        self,
+        store: BlockStore,
+        sessions: SessionIndex,
+        *,
+        max_cache_bytes: int | None = None,
+        block_ttl_seconds: float | None = None,
+    ):
         self.store = store
         self.sessions = sessions
+        self.max_cache_bytes = max_cache_bytes
+        self.block_ttl_seconds = block_ttl_seconds
+
+    def _maybe_evict(self, just_stored: str | None = None) -> None:
+        if self.max_cache_bytes is None and self.block_ttl_seconds is None:
+            return
+        if not hasattr(self.store, "evict"):
+            return
+        protected = {just_stored} if just_stored else None
+        self.store.evict(
+            max_bytes=self.max_cache_bytes,
+            max_age_seconds=self.block_ttl_seconds,
+            protected_ids=protected,
+        )
 
     # -- blocks ------------------------------------------------------------
     def store_block(self, h: dict, payload: bytes) -> tuple[dict, bytes]:
@@ -41,13 +106,21 @@ class CacheService:
         start_pos = h.get("start_pos")
         kind = h.get("kind", "prefix")
         token_hash = h.get("token_hash", "")
-        token_count = int(h.get("token_count", 0))
         session_id = h.get("session_id")
         tokens = h.get("tokens")
-        if not block_id:
+        if not block_id or not isinstance(block_id, str):
             return {"type": "stored", "status": "error", "message": "missing block_id"}, b""
+        if not model_id or not isinstance(model_id, str):
+            return {"type": "stored", "status": "error", "message": "missing model_id"}, b""
+        if start_pos is None:
+            return {"type": "stored", "status": "error", "message": "missing start_pos"}, b""
+        try:
+            start_pos_int = int(start_pos)
+            token_count = int(h.get("token_count", 0))
+        except (TypeError, ValueError):
+            return {"type": "stored", "status": "error", "message": "invalid numeric field"}, b""
         # recompute the id from the logical identity to catch caller errors
-        expected = block_id_for(model_id, start_pos, token_hash, kind)
+        expected = block_id_for(model_id, start_pos_int, str(token_hash), str(kind))
         if expected != block_id:
             return {
                 "type": "stored",
@@ -55,52 +128,153 @@ class CacheService:
                 "message": f"block_id mismatch: expected {expected}, got {block_id}",
             }, b""
         meta = self.store.store(
-            block_id=block_id, model_id=model_id, start_pos=int(start_pos),
-            kind=kind, token_hash=token_hash, token_count=token_count, payload=payload,
+            block_id=block_id,
+            model_id=model_id,
+            start_pos=start_pos_int,
+            kind=str(kind),
+            token_hash=str(token_hash),
+            token_count=token_count,
+            payload=payload,
             tokens=tokens if tokens is not None else None,
         )
         if session_id:
             try:
-                d = {
+                d: dict = {
                     "block_id": block_id,
-                    "start_pos": int(start_pos),
+                    "start_pos": start_pos_int,
                     "token_count": token_count,
-                    "kind": kind,
+                    "kind": str(kind),
                 }
                 if tokens is not None:
                     d["tokens"] = tokens
                 self.sessions.append_block(session_id, d)
             except SessionNotFoundError:
                 pass  # block stored even if the session is unknown/missing
+        self._maybe_evict(just_stored=block_id)
         return {"type": "stored", "status": "ok", "block_id": block_id, **meta}, b""
 
     def load_block(self, h: dict) -> tuple[dict, bytes]:
         block_id = h.get("block_id")
         model_id = h.get("model_id")
         try:
-            meta, payload = self.store.load(block_id, model_id)
-            resp = {"type": "loaded", "found": True, "block_id": block_id,
-                    "model_id": meta["model_id"], "start_pos": meta["start_pos"],
-                    "kind": meta["kind"], "token_count": meta["token_count"],
-                    "size_bytes": meta["size_bytes"]}
+            safe_id = validate_block_id(block_id)
+            meta, payload = self.store.load(safe_id, model_id)
+            resp: dict = {
+                "type": "loaded",
+                "found": True,
+                "block_id": safe_id,
+                "model_id": meta["model_id"],
+                "start_pos": meta["start_pos"],
+                "kind": meta["kind"],
+                "token_count": meta["token_count"],
+                "size_bytes": meta["size_bytes"],
+            }
             if "tokens" in meta:
                 resp["tokens"] = meta["tokens"]
+            if "crc32" in meta:
+                resp["crc32"] = meta["crc32"]
             return resp, payload
+        except BlockCorruptedError as e:
+            log.error("corrupted block on load (%s): %s", block_id, e)
+            return {
+                "type": "loaded",
+                "found": False,
+                "corrupted": True,
+                "block_id": block_id,
+            }, b""
         except BlockNotFoundError:
             return {"type": "loaded", "found": False, "block_id": block_id}, b""
+
+    def load_blocks(self, h: dict) -> tuple[dict, bytes]:
+        raw_ids = h.get("block_ids")
+        if not isinstance(raw_ids, list):
+            return {"type": "error", "message": "block_ids must be a list"}, b""
+        model_id = h.get("model_id")
+        entries: list[dict] = []
+        payload_chunks: list[bytes] = []
+        offset = 0
+        defer_rest = False
+
+        for bid in raw_ids:
+            if defer_rest:
+                entries.append({"block_id": bid, "found": False, "deferred": True})
+                continue
+            try:
+                safe_id = validate_block_id(bid)
+                meta, payload = self.store.load(safe_id, model_id)
+            except BlockCorruptedError as e:
+                log.error("corrupted block in batch load (%s): %s", bid, e)
+                entries.append({"block_id": bid, "found": False, "corrupted": True})
+                continue
+            except BlockNotFoundError:
+                entries.append({"block_id": bid, "found": False})
+                continue
+
+            if offset + len(payload) > MAX_PAYLOAD_BYTES:
+                entries.append({"block_id": safe_id, "found": False, "deferred": True})
+                defer_rest = True
+                continue
+
+            entry: dict = {
+                "block_id": safe_id,
+                "found": True,
+                "model_id": meta["model_id"],
+                "start_pos": meta["start_pos"],
+                "kind": meta["kind"],
+                "token_count": meta["token_count"],
+                "size_bytes": meta["size_bytes"],
+                "offset": offset,
+                "length": len(payload),
+            }
+            if "tokens" in meta:
+                entry["tokens"] = meta["tokens"]
+            if "crc32" in meta:
+                entry["crc32"] = meta["crc32"]
+            entries.append(entry)
+            payload_chunks.append(payload)
+            offset += len(payload)
+
+        return {"type": "loaded_blocks", "blocks": entries}, b"".join(payload_chunks)
 
     def exists_block(self, h: dict) -> tuple[dict, bytes]:
         block_id = h.get("block_id")
         model_id = h.get("model_id")
-        return {"type": "exists_resp", "block_id": block_id,
-                "found": self.store.exists(block_id, model_id)}, b""
+        try:
+            safe_id = validate_block_id(block_id)
+            found = self.store.exists(safe_id, model_id)
+        except BlockNotFoundError:
+            found = False
+        return {"type": "exists_resp", "block_id": block_id, "found": found}, b""
+
+    def exists_blocks(self, h: dict) -> tuple[dict, bytes]:
+        raw_ids = h.get("block_ids")
+        if not isinstance(raw_ids, list):
+            return {"type": "error", "message": "block_ids must be a list"}, b""
+        model_id = h.get("model_id")
+        found: dict[str, bool] = {}
+        for bid in raw_ids:
+            if not isinstance(bid, str):
+                continue
+            try:
+                safe_id = validate_block_id(bid)
+                found[bid] = bool(self.store.exists(safe_id, model_id))
+            except BlockNotFoundError:
+                found[bid] = False
+        return {"type": "exists_blocks_resp", "found": found}, b""
 
     def delete_block(self, h: dict) -> tuple[dict, bytes]:
         block_id = h.get("block_id")
         model_id = h.get("model_id")
-        removed = self.store.delete(block_id, model_id)
-        return {"type": "deleted", "block_id": block_id,
-                "status": "ok" if removed else "not_found"}, b""
+        try:
+            safe_id = validate_block_id(block_id)
+            removed = self.store.delete(safe_id, model_id)
+        except BlockNotFoundError:
+            removed = False
+        return {
+            "type": "deleted",
+            "block_id": block_id,
+            "status": "ok" if removed else "not_found",
+        }, b""
 
     # -- sessions ----------------------------------------------------------
     def create_session(self, h: dict) -> tuple[dict, bytes]:
@@ -124,13 +298,14 @@ class CacheService:
     def list_sessions(self, h: dict) -> tuple[dict, bytes]:
         model_id = h.get("model_id")
         state = h.get("state")
-        return {"type": "sessions_listed",
-                "sessions": self.sessions.list(model_id=model_id, state=state)}, b""
+        return {
+            "type": "sessions_listed",
+            "sessions": self.sessions.list(model_id=model_id, state=state),
+        }, b""
 
     def update_session(self, h: dict) -> tuple[dict, bytes]:
         session_id = h.get("session_id", "")
-        fields = {k: v for k, v in h.items()
-                  if k not in ("type", "session_id")}
+        fields = {k: v for k, v in h.items() if k not in ("type", "session_id")}
         try:
             s = self.sessions.update(session_id, **fields)
             return {"type": "session_updated", "session": s}, b""
@@ -138,8 +313,34 @@ class CacheService:
             return {"type": "session_updated", "status": "not_found"}, b""
 
     def delete_session(self, h: dict) -> tuple[dict, bytes]:
-        removed = self.sessions.delete(h.get("session_id", ""))
+        try:
+            removed = self.sessions.delete(h.get("session_id", ""))
+        except SessionNotFoundError:
+            removed = False
         return {"type": "session_deleted", "status": "ok" if removed else "not_found"}, b""
+
+    # -- maintenance / GC / eviction ---------------------------------------
+    def gc_orphans(self) -> tuple[dict, bytes]:
+        stats = gc_orphans(self.store, self.sessions)
+        return {"type": "gc_orphans_resp", **stats}, b""
+
+    def evict(self, h: dict) -> tuple[dict, bytes]:
+        if not hasattr(self.store, "evict"):
+            return {
+                "type": "evict_resp",
+                "deleted_blocks": 0,
+                "freed_bytes": 0,
+                "remaining_bytes": 0,
+            }, b""
+        max_bytes = h.get("max_bytes", self.max_cache_bytes)
+        max_age = h.get("max_age_seconds", self.block_ttl_seconds)
+        protected = h.get("protected_ids")
+        stats = self.store.evict(
+            max_bytes=int(max_bytes) if max_bytes is not None else None,
+            max_age_seconds=float(max_age) if max_age is not None else None,
+            protected_ids=set(protected) if protected else None,
+        )
+        return {"type": "evict_resp", **stats}, b""
 
     # -- entry point -------------------------------------------------------
     def dispatch(self, header: dict, payload: bytes) -> tuple[dict, bytes]:
@@ -151,8 +352,12 @@ class CacheService:
                 return self.store_block(header, payload)
             if msg_type == "load_block":
                 return self.load_block(header)
+            if msg_type == "load_blocks":
+                return self.load_blocks(header)
             if msg_type == "exists":
                 return self.exists_block(header)
+            if msg_type == "exists_blocks":
+                return self.exists_blocks(header)
             if msg_type == "delete_block":
                 return self.delete_block(header)
             if msg_type == "session_create":
@@ -165,6 +370,10 @@ class CacheService:
                 return self.update_session(header)
             if msg_type == "session_delete":
                 return self.delete_session(header)
+            if msg_type == "gc_orphans":
+                return self.gc_orphans()
+            if msg_type == "evict":
+                return self.evict(header)
             return {"type": "error", "message": f"unknown message type: {msg_type}"}, b""
         except StorageError as e:
             return {"type": "error", "message": str(e)}, b""
@@ -174,19 +383,37 @@ class CacheService:
 
 
 class CacheServer:
-    """Threaded TCP server; one thread per client connection."""
+    """Threaded TCP/TLS server; one thread per client connection."""
 
-    def __init__(self, service: CacheService, host: str = "127.0.0.1", port: int = 7676):
+    def __init__(
+        self,
+        service: CacheService,
+        host: str = "127.0.0.1",
+        port: int = 7676,
+        *,
+        max_connections: int = 256,
+        auth_token: str | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        handshake_timeout: float = 15.0,
+    ):
+        if auth_token is not None and auth_token == "":
+            raise ValueError("auth_token must not be empty (use None to disable)")
         self.service = service
         self.host = host
         self.requested_port = port
+        self.max_connections = max(1, int(max_connections))
+        self.auth_token = auth_token
+        self.ssl_context = ssl_context
+        self.handshake_timeout = float(handshake_timeout)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, port))
         self._sock.listen(128)
         self.port = self._sock.getsockname()[1]
         self._running = True
-        self._threads: list[threading.Thread] = []
+        self._stop_r, self._stop_w = socket.socketpair()
+        self._threads: set[threading.Thread] = set()
+        self._active_conns: set[socket.socket] = set()
         self._connections = 0
         self._conns_lock = threading.Lock()
 
@@ -200,76 +427,347 @@ class CacheServer:
                 conn, addr = self._sock.accept()
             except OSError:
                 break
-            t = threading.Thread(target=self._handle_conn, args=(conn, addr),
-                                 name=f"client-{addr[0]}:{addr[1]}", daemon=True)
-            t.start()
+            try:
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
             with self._conns_lock:
+                if not self._running or self._connections >= self.max_connections:
+                    log.warning(
+                        "rejecting connection from %s:%s (active=%d, max=%d)",
+                        addr[0], addr[1], self._connections, self.max_connections,
+                    )
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    continue
+                t = threading.Thread(
+                    target=self._handle_conn,
+                    args=(conn, addr),
+                    name=f"client-{addr[0]}:{addr[1]}",
+                    daemon=True,
+                )
                 self._connections += 1
-                self._threads.append(t)
+                self._threads.add(t)
+                self._active_conns.add(conn)
+            t.start()
 
-    def _handle_conn(self, conn: socket.socket, addr) -> None:
+    def _handle_conn(self, raw_conn: socket.socket, addr) -> None:
+        me = threading.current_thread()
+        conn: socket.socket = raw_conn
         try:
+            if self.ssl_context is not None:
+                raw_conn.settimeout(self.handshake_timeout)
+                try:
+                    tls_conn = self.ssl_context.wrap_socket(raw_conn, server_side=True)
+                except (ssl.SSLError, OSError) as e:
+                    log.warning("TLS handshake failed from %s:%s: %s", addr[0], addr[1], e)
+                    try:
+                        raw_conn.close()
+                    except OSError:
+                        pass
+                    return
+                with self._conns_lock:
+                    self._active_conns.discard(raw_conn)
+                    self._active_conns.add(tls_conn)
+                conn = tls_conn
+
+            authenticated = self.auth_token is None
             with conn:
                 conn.settimeout(120.0)
                 while self._running:
+                    # SSLSocket may buffer decrypted bytes internally that select() won't see.
+                    has_pending = hasattr(conn, "pending") and conn.pending() > 0
+                    if not has_pending:
+                        ready, _, _ = select.select([conn, self._stop_r], [], [], 120.0)
+                        if not ready or self._stop_r in ready or not self._running:
+                            break
                     reply = recv_message(conn)
                     if reply is None:
                         break
                     header, payload = reply
+                    msg_type = header.get("type")
+
+                    if msg_type == "auth":
+                        if self.auth_token is None:
+                            authenticated = True
+                            send_message(conn, {"type": "auth_ok"}, b"")
+                            continue
+                        if _verify_token(header.get("token"), self.auth_token):
+                            authenticated = True
+                            send_message(conn, {"type": "auth_ok"}, b"")
+                            continue
+                        log.warning("rejected invalid auth token from %s:%s", addr[0], addr[1])
+                        send_message(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "unauthorized",
+                                "message": "invalid auth token",
+                            },
+                            b"",
+                        )
+                        break
+
+                    if not authenticated:
+                        log.warning(
+                            "rejected unauthenticated %r from %s:%s",
+                            msg_type, addr[0], addr[1],
+                        )
+                        send_message(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "unauthorized",
+                                "message": "authentication required",
+                            },
+                            b"",
+                        )
+                        break
+
                     resp_header, resp_payload = self.service.dispatch(header, payload)
                     send_message(conn, resp_header, resp_payload)
-        except (socket.timeout, ConnectionError, ValueError):
+        except (socket.timeout, ConnectionError, ValueError, ssl.SSLError, OSError):
             pass
         except Exception:
             log.exception("connection handler error")
         finally:
             with self._conns_lock:
                 self._connections -= 1
+                self._active_conns.discard(raw_conn)
+                self._active_conns.discard(conn)
+                self._threads.discard(me)
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        """Signal-safe shutdown nudge that wakes accept() and select()."""
         self._running = False
+        try:
+            self._stop_w.sendall(b"\x00")
+        except OSError:
+            pass
         try:
             self._sock.close()
         except Exception:
             pass
-        for t in list(self._threads):
+
+    def stop(self) -> None:
+        self.request_stop()
+        with self._conns_lock:
+            conns = list(self._active_conns)
+            threads = list(self._threads)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+        for t in threads:
             t.join(timeout=2.0)
+        for s in (self._stop_r, self._stop_w):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _run_healthcheck(config: ServerConfig, auth_token: str | None) -> int:
+    """Ping a local server instance (used by container HEALTHCHECK)."""
+    target_host = "127.0.0.1" if config.host in ("0.0.0.0", "::", "") else config.host
+    use_tls = bool(config.tls_certfile)
+    hc_cert = os.environ.get("SAPWOOD_HEALTHCHECK_TLS_CERTFILE")
+    hc_key = os.environ.get("SAPWOOD_HEALTHCHECK_TLS_KEYFILE")
+    if config.tls_require_client_cert and not hc_cert:
+        # Without a dedicated client cert, fall back to a TCP connect probe.
+        try:
+            with socket.create_connection((target_host, config.port), timeout=5.0):
+                return 0
+        except OSError as e:
+            print(f"healthcheck tcp probe failed: {e}", file=sys.stderr)
+            return 1
+    try:
+        with KVCacheClient(
+            host=target_host,
+            port=config.port,
+            timeout=5.0,
+            auth_token=auth_token,
+            tls=use_tls,
+            tls_certfile=hc_cert,
+            tls_keyfile=hc_key,
+            tls_insecure_skip_verify=use_tls,
+        ) as client:
+            return 0 if client.ping() else 1
+    except Exception as e:
+        print(f"healthcheck failed: {e}", file=sys.stderr)
+        return 1
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Sapwood KV-cache server")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=7676)
-    parser.add_argument("--cache-dir", required=False,
-                        help="directory for the disk store (disk backend; required for --backend=disk)")
-    parser.add_argument("--backend", choices=("disk", "valkey"), default="disk",
-                        help="storage backend (default: disk)")
-    parser.add_argument("--valkey-url", default="redis://127.0.0.1:6379/0",
-                        help="Valkey URL when --backend=valkey")
-    parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--host", default=os.environ.get("SAPWOOD_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=_env_int("SAPWOOD_PORT", 7676))
+    parser.add_argument(
+        "--cache-dir",
+        default=os.environ.get("SAPWOOD_CACHE_DIR", ".sapwood-cache"),
+        help="directory for the disk store (disk backend; default: .sapwood-cache)",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("disk", "valkey"),
+        default=os.environ.get("SAPWOOD_BACKEND", "disk"),
+        help="storage backend (default: disk)",
+    )
+    parser.add_argument(
+        "--valkey-url",
+        default=os.environ.get("SAPWOOD_VALKEY_URL", "redis://127.0.0.1:6379/0"),
+        help="Valkey URL when --backend=valkey",
+    )
+    parser.add_argument(
+        "--max-connections",
+        type=int,
+        default=_env_int("SAPWOOD_MAX_CONNECTIONS", 256),
+        help="maximum concurrent client connections (default: 256)",
+    )
+    parser.add_argument(
+        "--max-cache-bytes",
+        type=int,
+        default=_env_int("SAPWOOD_MAX_CACHE_BYTES", None),
+        help="optional disk quota in bytes (LRU eviction when exceeded)",
+    )
+    parser.add_argument(
+        "--block-ttl-seconds",
+        type=float,
+        default=_env_float("SAPWOOD_BLOCK_TTL_SECONDS", None),
+        help="optional block TTL in seconds",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("SAPWOOD_AUTH_TOKEN") or None,
+        help="optional shared-secret bearer token (or set SAPWOOD_AUTH_TOKEN)",
+    )
+    parser.add_argument(
+        "--auth-token-file",
+        default=os.environ.get("SAPWOOD_AUTH_TOKEN_FILE") or None,
+        help="path to file containing shared-secret auth token (or SAPWOOD_AUTH_TOKEN_FILE)",
+    )
+    parser.add_argument(
+        "--tls-certfile",
+        default=os.environ.get("SAPWOOD_TLS_CERTFILE") or None,
+        help="path to PEM server certificate for TLS (or SAPWOOD_TLS_CERTFILE)",
+    )
+    parser.add_argument(
+        "--tls-keyfile",
+        default=os.environ.get("SAPWOOD_TLS_KEYFILE") or None,
+        help="path to PEM private key for TLS (or SAPWOOD_TLS_KEYFILE)",
+    )
+    parser.add_argument(
+        "--tls-cafile",
+        default=os.environ.get("SAPWOOD_TLS_CAFILE") or None,
+        help="path to PEM CA bundle for client verification / mTLS (or SAPWOOD_TLS_CAFILE)",
+    )
+    parser.add_argument(
+        "--tls-require-client-cert",
+        action="store_true",
+        default=_env_bool("SAPWOOD_TLS_REQUIRE_CLIENT_CERT", False),
+        help="require valid client certificates (mTLS; requires --tls-cafile)",
+    )
+    parser.add_argument(
+        "--healthcheck",
+        action="store_true",
+        help="probe a running local server and exit 0 if healthy, 1 otherwise",
+    )
+    parser.add_argument(
+        "--log-level",
+        default=os.environ.get("SAPWOOD_LOG_LEVEL", "INFO"),
+    )
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=getattr(logging, args.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
 
     config = ServerConfig(
-        host=args.host, port=args.port, cache_dir=args.cache_dir,
-        backend=args.backend, valkey_url=args.valkey_url,
+        host=args.host,
+        port=args.port,
+        cache_dir=args.cache_dir,
+        backend=args.backend,
+        valkey_url=args.valkey_url,
+        max_connections=args.max_connections,
+        max_cache_bytes=args.max_cache_bytes,
+        block_ttl_seconds=args.block_ttl_seconds,
+        auth_token=args.auth_token,
+        auth_token_file=args.auth_token_file,
+        tls_certfile=args.tls_certfile,
+        tls_keyfile=args.tls_keyfile,
+        tls_cafile=args.tls_cafile,
+        tls_require_client_cert=args.tls_require_client_cert,
     )
+    auth_token = resolve_auth_token(config.auth_token, config.auth_token_file)
+
+    if args.healthcheck:
+        sys.exit(_run_healthcheck(config, auth_token))
+
+    ssl_context: ssl.SSLContext | None = None
+    if config.tls_certfile:
+        ssl_context = build_server_ssl_context(
+            certfile=config.tls_certfile,
+            keyfile=config.tls_keyfile,
+            cafile=config.tls_cafile,
+            require_client_cert=config.tls_require_client_cert,
+        )
+    elif auth_token is not None:
+        log.warning(
+            "auth_token is enabled without TLS; tokens will traverse the network in plaintext"
+        )
+
     if config.backend == "valkey":
         from .valkey_backend import make_backend
         store, sessions = make_backend(config)
         backend_desc = f"valkey={args.valkey_url}"
     else:
-        if not config.cache_dir:
-            parser.error("--cache-dir is required for --backend=disk (default)")
         store = BlockStore(config.cache_dir)
         sessions = SessionIndex(config.cache_dir)
         backend_desc = f"disk={config.cache_dir}"
 
-    service = CacheService(store, sessions)
-    server = CacheServer(service, host=config.host, port=config.port)
-    log.info("listening on %s:%d (%s)", server.host, server.port, backend_desc)
+    service = CacheService(
+        store,
+        sessions,
+        max_cache_bytes=config.max_cache_bytes,
+        block_ttl_seconds=config.block_ttl_seconds,
+    )
+    server = CacheServer(
+        service,
+        host=config.host,
+        port=config.port,
+        max_connections=config.max_connections,
+        auth_token=auth_token,
+        ssl_context=ssl_context,
+    )
+
+    def _on_signal(signum, _frame) -> None:
+        log.info("received signal %s; shutting down", signum)
+        server.request_stop()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    security_bits = []
+    if ssl_context is not None:
+        security_bits.append("mTLS" if config.tls_require_client_cert else "TLS")
+    if auth_token is not None:
+        security_bits.append("token-auth")
+    security_desc = f", security={'+'.join(security_bits)}" if security_bits else ""
+    log.info(
+        "listening on %s:%d (%s%s)",
+        server.host, server.port, backend_desc, security_desc,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
