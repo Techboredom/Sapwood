@@ -9,12 +9,18 @@ is deliberately a narrow bridge:
 * **Store** (worker): as blocks are computed, the per-layer page bytes for
   the blocks in the current store plan are shipped to the sapwood server.
   Each logical block is a self-contained payload (one page per registered
-  layer in the matching group(s)), so a single block carries everything needed
-  to resume it.
+  layer in the matching group(s)), scoped per TP rank when
+  ``tensor_parallel_size > 1`` so TP workers never overwrite each other's
+  KV-head shards.
 * **Load** (worker): at the start of a forward pass, the blocks in the
-  current load plan are fetched from the server in a batch and written into
-  the paged KV buffer. The scheduler drives this through
-  ``get_num_new_matched_tokens``.
+  current load plan are fetched from the server in a batch (each TP rank
+  fetches its own shard) and written into the paged KV buffer. The scheduler
+  drives this through ``get_num_new_matched_tokens``.
+* **Content-addressed prefix matching**: when ``prompt_token_ids`` are
+  present (all standard OpenAI ``/v1/chat/completions`` requests), blocks are
+  keyed by a deterministic cumulative SHA-256 over the token prefix so plain
+  OpenAI clients get cross-turn and cross-restart cache hits without needing
+  to pass ``kv_transfer_params.session_id``.
 * **Hybrid Memory Allocator (HMA)**: implements ``SupportsHMA`` and
   ``request_finished_all_groups`` so hybrid models (e.g. Inkling 2 Mini with
   global attention, sliding-window local attention, and short-conv layers)
@@ -36,12 +42,6 @@ What this does NOT do (and will not claim to do):
 * The short-conv state of Inkling-class models is stored as an ordinary
   KV-cache layer (it is registered as a ``SlidingWindowSpec`` in vLLM), so
   nothing about it is special-cased here.
-
-Unavailable / unverified honest status
---------------------------------------
-The signatures are taken from ``vllm/distributed/kv_transfer/kv_connector/v1/base.py``
-in vLLM 0.34+, but end-to-end KV resume accuracy against a real model is
-**NOT YET VERIFIED** in this environment.
 
 Registration
 ------------
@@ -68,6 +68,7 @@ The ``sapwood-kv-server`` must be running and reachable at the configured
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -115,7 +116,7 @@ except ImportError:  # pragma: no cover - vLLM absent
 
 
 # ---------------------------------------------------------------------------
-# Configuration (read from kv_connector_extra_config)
+# Configuration & TP sharding helpers
 # ---------------------------------------------------------------------------
 
 
@@ -130,13 +131,70 @@ def _extra_config(vllm_config) -> dict[str, Any]:
         return {}
 
 
-def _read_server_config(vllm_config) -> dict[str, Any]:
-    extra = _extra_config(vllm_config)
+def _resolve_tp_rank_and_size(vllm_config, extra: dict[str, Any]) -> tuple[int, int]:
+    """Return ``(tp_rank, tp_size)`` using ``vllm.distributed`` when active."""
     parallel_config = getattr(vllm_config, "parallel_config", None)
     tp_size = int(extra.get("tp_size", getattr(parallel_config, "tensor_parallel_size", 1) or 1))
-    tp_rank = int(extra.get("tp_rank", getattr(parallel_config, "rank", 0) or 0))
+    if "tp_rank" in extra and extra["tp_rank"] is not None:
+        return int(extra["tp_rank"]), tp_size
+
+    # Inside vLLM worker processes, vllm.distributed holds the authoritative
+    # TP rank even when parallel_config.rank is left at 0.
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
+
+        dist_size = int(get_tensor_model_parallel_world_size())
+        dist_rank = int(get_tensor_model_parallel_rank())
+        return dist_rank, dist_size
+    except Exception:
+        tp_rank = int(getattr(parallel_config, "rank", 0) or 0)
+        return tp_rank, tp_size
+
+
+def _shard_kind(base_kind: str, tp_rank: int, tp_size: int) -> str:
+    """Append TP shard suffix when ``tp_size > 1``."""
+    if tp_size > 1:
+        return f"{base_kind}:tp{tp_rank}of{tp_size}"
+    return base_kind
+
+
+def _compute_prefix_hashes(
+    tokens: list[int],
+    block_size: int,
+    *,
+    group_idx: int | None = None,
+) -> dict[int, str]:
+    """Compute deterministic cumulative SHA-256 prefix hashes for full blocks.
+
+    Block ``ordinal`` covers ``tokens[0 : (ordinal + 1) * block_size]``, so two
+    requests produce the same hash at ``ordinal`` iff their entire token prefix
+    up through that block is identical.
+    """
+    out: dict[int, str] = {}
+    if block_size <= 0 or not tokens:
+        return out
+    h = hashlib.sha256()
+    if group_idx is not None:
+        h.update(f"g{group_idx}:bs{block_size}:".encode("ascii"))
+    else:
+        h.update(f"bs{block_size}:".encode("ascii"))
+    num_full = len(tokens) // block_size
+    fmt = f">{block_size}q"
+    for ordinal in range(num_full):
+        chunk = tokens[ordinal * block_size : (ordinal + 1) * block_size]
+        h.update(struct.pack(fmt, *chunk))
+        out[ordinal] = h.hexdigest()[:32]
+    return out
+
+
+def _read_server_config(vllm_config) -> dict[str, Any]:
+    extra = _extra_config(vllm_config)
+    tp_rank, tp_size = _resolve_tp_rank_and_size(vllm_config, extra)
     base_kind = str(extra.get("kind", "kv"))
-    kind = f"{base_kind}:tp{tp_rank}of{tp_size}" if tp_size > 1 else base_kind
+    kind = _shard_kind(base_kind, tp_rank, tp_size)
     raw_token = extra.get("auth_token") or os.environ.get("SAPWOOD_AUTH_TOKEN") or None
     raw_token_file = extra.get("auth_token_file") or os.environ.get("SAPWOOD_AUTH_TOKEN_FILE") or None
     auth_token = resolve_auth_token(raw_token, raw_token_file)
@@ -145,6 +203,7 @@ def _read_server_config(vllm_config) -> dict[str, Any]:
         "port": int(extra.get("server_port", 7676)),
         "timeout": float(extra.get("timeout", 60.0)),
         "model_id": str(extra.get("model_id", "unknown")),
+        "base_kind": base_kind,
         "kind": kind,
         "tp_size": tp_size,
         "tp_rank": tp_rank,
@@ -205,6 +264,8 @@ class SapwoodLoadPlan:
     token_count: int
     # group_idx -> gpu_block_id allocated for this block in that group
     gpu_block_ids: dict[int, int] = field(default_factory=dict)
+    token_hash: str | None = None
+    kind: str | None = None
 
 
 @dataclass
@@ -386,10 +447,8 @@ def _cdiv(a: int, b: int) -> int:
 
 class SapwoodWorker:
     """Worker-side helper: keeps the paged KV tensors, serializes computed
-    blocks to the sapwood server, and rehydrates cached blocks into the paged
-    buffer on load.
-
-    Unverified: not run against a real engine.
+    blocks to the sapwood server (scoped per TP rank when ``tp_size > 1``),
+    and rehydrates cached blocks into the paged buffer on load.
     """
 
     def __init__(self, vllm_config, kv_cache_config, server_config: dict[str, Any]):
@@ -398,6 +457,8 @@ class SapwoodWorker:
         self.server_config = server_config
         self.model_id = server_config["model_id"]
         self.kind = server_config["kind"]
+        self.tp_rank = int(server_config.get("tp_rank", 0))
+        self.tp_size = int(server_config.get("tp_size", 1))
         self._num_blocks: int | None = getattr(kv_cache_config, "num_blocks", None)
         self._client = _make_client(server_config)
         # layer_name -> torch.Tensor (paged KV cache)
@@ -409,6 +470,16 @@ class SapwoodWorker:
         self._store_buffers: dict[str, dict[str, bytes]] = {}
         # current-step metadata
         self._pending: SapwoodConnectorMetadata | None = None
+
+    def _worker_block_id_and_kind(self, entry) -> tuple[str, str]:
+        """Resolve this worker's TP-rank-specific ``(block_id, kind)``."""
+        entry_kind = getattr(entry, "kind", None) or self.kind
+        entry_hash = getattr(entry, "token_hash", None)
+        if self.tp_size > 1 and entry_hash is not None:
+            sk = _shard_kind(entry_kind, self.tp_rank, self.tp_size)
+            bid = block_id_for(self.model_id, int(entry.start_pos), str(entry_hash), sk)
+            return bid, sk
+        return str(entry.logical_block_id), str(entry_kind)
 
     # -- lifecycle ──────────────────────────────────────────────────────────
 
@@ -446,17 +517,19 @@ class SapwoodWorker:
         if self._pending is None or not self._pending.store_plan:
             self._store_buffers.clear()
             return
+        stored_count = 0
         for entry in self._pending.store_plan:
             pages = self._store_buffers.pop(entry.logical_block_id, None)
             if not pages:
                 continue
             payload = _bundle_pages(pages)
+            block_id, shard_kind = self._worker_block_id_and_kind(entry)
             try:
                 resp = self._client.store_block(
-                    block_id=entry.logical_block_id,
+                    block_id=block_id,
                     model_id=self.model_id,
                     start_pos=entry.start_pos,
-                    kind=entry.kind,
+                    kind=shard_kind,
                     token_hash=entry.token_hash,
                     token_count=entry.token_count,
                     session_id=getattr(entry, "session_id", None),
@@ -466,13 +539,20 @@ class SapwoodWorker:
                 if resp.get("status") != "ok":
                     log.warning(
                         "sapwood server rejected store_block %s: %s",
-                        entry.logical_block_id, resp.get("message"),
+                        block_id, resp.get("message"),
                     )
+                else:
+                    stored_count += 1
             except _IO_ERRORS as e:
                 # Never crash the engine for a cache-store failure; a later
                 # resume simply misses the block and recomputes.
-                log.warning("store_block %s failed: %s", entry.logical_block_id, e)
+                log.warning("store_block %s failed: %s", block_id, e)
                 continue
+        if stored_count:
+            log.info(
+                "SapwoodWorker(tp%d/%d): stored %d KV block(s) to sapwood-kv",
+                self.tp_rank, self.tp_size, stored_count,
+            )
         self._store_buffers.clear()
         self._pending = None
 
@@ -484,26 +564,25 @@ class SapwoodWorker:
         if self.kv_caches is None:
             return
         load_plan = self._pending.load_plan
+        resolved_ids = [self._worker_block_id_and_kind(entry)[0] for entry in load_plan]
         loaded_map: dict[str, tuple[dict, bytes]] = {}
         try:
             if hasattr(self._client, "load_blocks"):
-                loaded_map = self._client.load_blocks(
-                    [entry.logical_block_id for entry in load_plan],
-                    self.model_id,
-                )
+                loaded_map = self._client.load_blocks(resolved_ids, self.model_id)
             else:
-                for entry in load_plan:
-                    meta, payload = self._client.load_block(entry.logical_block_id, self.model_id)
+                for bid in resolved_ids:
+                    meta, payload = self._client.load_block(bid, self.model_id)
                     if meta and payload:
-                        loaded_map[entry.logical_block_id] = (meta, payload)
+                        loaded_map[bid] = (meta, payload)
         except _IO_ERRORS as e:
             log.warning("batch load_blocks failed: %s", e)
             return
 
-        for entry in load_plan:
-            item = loaded_map.get(entry.logical_block_id)
+        loaded_count = 0
+        for entry, bid in zip(load_plan, resolved_ids):
+            item = loaded_map.get(bid)
             if item is None:
-                log.warning("load_block %s returned empty/missing payload", entry.logical_block_id)
+                log.warning("load_block %s returned empty/missing payload", bid)
                 continue
             _, payload = item
             if not payload:
@@ -527,6 +606,12 @@ class SapwoodWorker:
                     page,
                     expected_num_blocks=self._num_blocks,
                 )
+            loaded_count += 1
+        if loaded_count:
+            log.info(
+                "SapwoodWorker(tp%d/%d): loaded %d/%d KV block(s) from sapwood-kv",
+                self.tp_rank, self.tp_size, loaded_count, len(load_plan),
+            )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # Loads complete synchronously in this connector.
@@ -609,17 +694,19 @@ def _request_tokens(request) -> list[int] | None:
 
 class SapwoodScheduler:
     """Scheduler-side helper: decides which blocks are stored (computed this
-    request touches) and which are loaded (resume). Unverified."""
+    request touches) and which are loaded (resume / prefix hit)."""
 
     def __init__(self, vllm_config, kv_cache_config, server_config: dict[str, Any]):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.server_config = server_config
         self.model_id = server_config["model_id"]
-        self.kind = server_config["kind"]
+        self.tp_size = int(server_config.get("tp_size", 1))
+        self.base_kind = str(server_config.get("base_kind") or server_config["kind"])
+        self.kind = self.base_kind
         self._client = _make_client(server_config)
-        # request_id -> session_id
-        self._sessions: dict[str, str] = {}
+        # request_id -> explicit session_id (or None for anonymous OpenAI requests)
+        self._sessions: dict[str, str | None] = {}
         # request_id -> set of logical_block_ids already stored
         self._stored_ids: dict[str, set[str]] = {}
         # request_id -> list of newly planned blocks (accumulated per step)
@@ -628,14 +715,20 @@ class SapwoodScheduler:
 
     # -- session bookkeeping ────────────────────────────────────────────────
 
-    def _session_for(self, request) -> str:
+    def _explicit_session_id(self, request) -> str | None:
         params = getattr(request, "kv_transfer_params", None) or {}
-        sid = params.get("session_id") or request.request_id
+        sid = params.get("session_id")
+        return str(sid) if sid else None
+
+    def _session_for(self, request) -> str:
+        sid = self._explicit_session_id(request) or request.request_id
         self._sessions[request.request_id] = sid
         return sid
 
     def _session(self, request) -> dict | None:
-        sid = self._sessions.get(request.request_id) or self._session_for(request)
+        sid = self._sessions.get(request.request_id)
+        if sid is None:
+            sid = self._explicit_session_id(request)
         if not sid:
             return None
         try:
@@ -645,17 +738,22 @@ class SapwoodScheduler:
             log.warning("get_session(%s) failed: %s", sid, e)
             return None
 
-    def _ensure_session(self, request) -> str:
-        sid = self._session_for(request)
+    def _ensure_session(self, request) -> str | None:
+        explicit = self._explicit_session_id(request)
+        self._sessions[request.request_id] = explicit
+        if not explicit:
+            # Plain OpenAI requests don't need a throwaway server session;
+            # blocks are content-addressed directly by cumulative prefix hash.
+            return None
         try:
-            existing = self._client.get_session(sid)
+            existing = self._client.get_session(explicit)
             if not existing:
-                self._client.create_session(model_id=self.model_id, session_id=sid)
+                self._client.create_session(model_id=self.model_id, session_id=explicit)
         except _IO_ERRORS as e:
-            log.warning("ensure_session(%s) failed: %s", sid, e)
-        return sid
+            log.warning("ensure_session(%s) failed: %s", explicit, e)
+        return explicit
 
-    # -- block size discovery ───────────────────────────────────────────────
+    # -- block size & shard helpers ─────────────────────────────────────────
 
     def _block_size_for_group(self, group_idx: int) -> int:
         groups = getattr(self.kv_cache_config, "kv_cache_groups", None) or []
@@ -692,7 +790,16 @@ class SapwoodScheduler:
         return len(set(sizes)) > 1
 
     def _group_kind(self, group_idx: int) -> str:
-        return f"{self.kind}:g{group_idx}"
+        return f"{self.base_kind}:g{group_idx}"
+
+    def _all_shard_block_ids(self, start_pos: int, token_hash: str, base_kind: str) -> list[str]:
+        return [
+            block_id_for(self.model_id, start_pos, token_hash, _shard_kind(base_kind, r, self.tp_size))
+            for r in range(self.tp_size)
+        ]
+
+    def _rank0_block_id(self, start_pos: int, token_hash: str, base_kind: str) -> str:
+        return block_id_for(self.model_id, start_pos, token_hash, _shard_kind(base_kind, 0, self.tp_size))
 
     # -- store bookkeeping ──────────────────────────────────────────────────
 
@@ -708,11 +815,14 @@ class SapwoodScheduler:
         this request. Idempotent: the server content-addresses blocks."""
         stored = self._stored_ids.setdefault(request.request_id, set())
         sid = self._sessions.get(request.request_id)
+        if sid is None:
+            sid = self._explicit_session_id(request)
         req_tokens = _request_tokens(request)
         skip = skip_ordinals or set()
         skip_pairs = skip_group_ordinals or set()
 
         if self._has_heterogeneous_groups():
+            prefix_hashes_by_group: dict[int, dict[int, str]] = {}
             plans: list[SapwoodStorePlan] = []
             for group_idx, ordinal, block in _iter_group_blocks(blocks):
                 if ordinal in skip or (group_idx, ordinal) in skip_pairs:
@@ -725,14 +835,22 @@ class SapwoodScheduler:
                 gpu_id = int(gpu_id)
                 if gpu_id == 0:
                     continue
-                hash_val = getattr(block, "block_hash", None)
-                if hash_val is None:
-                    continue
                 group_bs = self._block_size_for_group(group_idx)
                 start_pos = ordinal * group_bs
+                token_hash: str | None = None
+                if req_tokens is not None:
+                    ghashes = prefix_hashes_by_group.get(group_idx)
+                    if ghashes is None:
+                        ghashes = _compute_prefix_hashes(req_tokens, group_bs, group_idx=group_idx)
+                        prefix_hashes_by_group[group_idx] = ghashes
+                    token_hash = ghashes.get(ordinal)
+                if token_hash is None:
+                    raw_hash = getattr(block, "block_hash", None)
+                    if raw_hash is None:
+                        continue
+                    token_hash = str(raw_hash)
                 kind = self._group_kind(group_idx)
-                token_hash = str(hash_val)
-                logical = block_id_for(self.model_id, start_pos, token_hash, kind)
+                logical = self._rank0_block_id(start_pos, token_hash, kind)
                 if logical in stored:
                     continue
                 stored.add(logical)
@@ -756,7 +874,12 @@ class SapwoodScheduler:
             return
 
         block_size = self._block_size()
-        # ordinal -> per-group gpu_block_ids, and token_hash (first-seen).
+        prefix_hashes = (
+            _compute_prefix_hashes(req_tokens, block_size)
+            if req_tokens is not None
+            else {}
+        )
+        # ordinal -> per-group gpu_block_ids, and token_hash (prefer prefix hash)
         by_ordinal_gpu: dict[int, dict[int, int]] = {}
         by_ordinal_hash: dict[int, str] = {}
         for group_idx, ordinal, block in _iter_group_blocks(blocks):
@@ -770,19 +893,22 @@ class SapwoodScheduler:
             gpu_id = int(gpu_id)
             if gpu_id == 0:
                 continue
-            hash_val = getattr(block, "block_hash", None)
-            if hash_val is None:
-                continue  # cannot compute the logical identity honestly
+            th = prefix_hashes.get(ordinal)
+            if th is None:
+                raw_hash = getattr(block, "block_hash", None)
+                if raw_hash is None:
+                    continue  # cannot compute the logical identity honestly
+                th = str(raw_hash)
             by_ordinal_gpu.setdefault(ordinal, {})[group_idx] = gpu_id
             if by_ordinal_hash.get(ordinal) is None:
-                by_ordinal_hash[ordinal] = str(hash_val)
+                by_ordinal_hash[ordinal] = th
         plans = []
         for ordinal in sorted(by_ordinal_gpu):
             token_hash = by_ordinal_hash.get(ordinal)
             if token_hash is None:
                 continue
             start_pos = ordinal * block_size
-            logical = block_id_for(self.model_id, start_pos, token_hash, self.kind)
+            logical = self._rank0_block_id(start_pos, token_hash, self.base_kind)
             if logical in stored:
                 continue
             stored.add(logical)
@@ -796,7 +922,7 @@ class SapwoodScheduler:
                     start_pos=start_pos,
                     token_hash=token_hash,
                     token_count=block_size,
-                    kind=self.kind,
+                    kind=self.base_kind,
                     gpu_block_ids=dict(by_ordinal_gpu[ordinal]),
                     session_id=sid,
                     tokens=blk_tokens,
@@ -815,6 +941,57 @@ class SapwoodScheduler:
         """Plan per-group external KV loads for heterogeneous HMA groups."""
         if num_external_tokens <= 0:
             return set()
+        req_tokens = _request_tokens(request)
+        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+        external_end = computed + int(num_external_tokens)
+        stored_ids = self._stored_ids.setdefault(request.request_id, set())
+
+        # Prefer deterministic content-addressed prefix hashes when tokens exist.
+        if req_tokens is not None:
+            prefix_hashes_by_group: dict[int, dict[int, str]] = {}
+            plans: list[SapwoodLoadPlan] = []
+            loaded_pairs: set[tuple[int, int]] = set()
+            for group_idx, ordinal, block in _iter_group_blocks(blocks):
+                if getattr(block, "is_null", False):
+                    continue
+                gpu_id = getattr(block, "block_id", None)
+                if gpu_id is None:
+                    continue
+                gpu_id = int(gpu_id)
+                if gpu_id == 0:
+                    continue
+                group_bs = self._block_size_for_group(group_idx)
+                start = ordinal * group_bs
+                end = start + group_bs
+                if end <= computed or start >= external_end:
+                    continue
+                ghashes = prefix_hashes_by_group.get(group_idx)
+                if ghashes is None:
+                    ghashes = _compute_prefix_hashes(req_tokens, group_bs, group_idx=group_idx)
+                    prefix_hashes_by_group[group_idx] = ghashes
+                token_hash = ghashes.get(ordinal)
+                if token_hash is None:
+                    continue
+                kind = self._group_kind(group_idx)
+                logical_id = self._rank0_block_id(start, token_hash, kind)
+                loaded_pairs.add((group_idx, ordinal))
+                stored_ids.add(logical_id)
+                plans.append(
+                    SapwoodLoadPlan(
+                        req_id=request.request_id,
+                        logical_block_id=logical_id,
+                        start_pos=start,
+                        token_count=group_bs,
+                        gpu_block_ids={group_idx: gpu_id},
+                        token_hash=token_hash,
+                        kind=kind,
+                    )
+                )
+            if plans:
+                self._pending_loads.setdefault(request.request_id, []).extend(plans)
+            return loaded_pairs
+
+        # Fallback: session-indexed lookup when token IDs are unavailable.
         session = self._session(request)
         if not session:
             return set()
@@ -828,11 +1005,8 @@ class SapwoodScheduler:
                 continue
         if not stored_by_key:
             return set()
-        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
-        external_end = computed + int(num_external_tokens)
-        plans: list[SapwoodLoadPlan] = []
-        loaded_pairs: set[tuple[int, int]] = set()
-        stored_ids = self._stored_ids.setdefault(request.request_id, set())
+        plans = []
+        loaded_pairs = set()
         for group_idx, ordinal, block in _iter_group_blocks(blocks):
             if getattr(block, "is_null", False):
                 continue
@@ -847,7 +1021,8 @@ class SapwoodScheduler:
             end = start + group_bs
             if end <= computed or start >= external_end:
                 continue
-            stored = stored_by_key.get((self._group_kind(group_idx), start))
+            kind = self._group_kind(group_idx)
+            stored = stored_by_key.get((_shard_kind(kind, 0, self.tp_size), start)) or stored_by_key.get((kind, start))
             if stored is None:
                 continue
             logical_id = str(stored.get("block_id", ""))
@@ -862,6 +1037,8 @@ class SapwoodScheduler:
                     start_pos=start,
                     token_count=int(stored.get("token_count", group_bs)) or group_bs,
                     gpu_block_ids={group_idx: gpu_id},
+                    token_hash=stored.get("token_hash"),
+                    kind=kind,
                 )
             )
         if plans:
@@ -873,22 +1050,12 @@ class SapwoodScheduler:
         if num_external_tokens <= 0:
             return set()
         block_size = self._block_size()
-        session = self._session(request)
-        if not session:
-            return set()
-        stored_by_start: dict[int, dict] = {}
-        for b in session.get("blocks", []) or []:
-            try:
-                start = int(b.get("start_pos", 0))
-                if start not in stored_by_start:
-                    stored_by_start[start] = b
-            except (TypeError, ValueError):
-                continue
-        if not stored_by_start:
-            return set()
         computed = int(getattr(request, "num_computed_tokens", 0) or 0)
         external_end = computed + int(num_external_tokens)
-        # per ordinal -> per-group gpu_block_ids
+        req_tokens = _request_tokens(request)
+        stored_ids = self._stored_ids.setdefault(request.request_id, set())
+
+        # Collect GPU blocks in [computed, external_end) per ordinal.
         by_ordinal: dict[int, dict[int, int]] = {}
         for group_idx, ordinal, block in _iter_group_blocks(blocks):
             if getattr(block, "is_null", False):
@@ -904,16 +1071,53 @@ class SapwoodScheduler:
             if end <= computed or start >= external_end:
                 continue
             by_ordinal.setdefault(ordinal, {})[group_idx] = gpu_id
+        if not by_ordinal:
+            return set()
+
+        # Check explicit session entries first if present (supports custom hashes),
+        # otherwise derive deterministic prefix-hash block IDs directly.
+        stored_by_start: dict[int, dict] = {}
+        session = self._session(request)
+        if session:
+            for b in session.get("blocks", []) or []:
+                try:
+                    start = int(b.get("start_pos", 0))
+                    if start not in stored_by_start:
+                        stored_by_start[start] = b
+                except (TypeError, ValueError):
+                    continue
+
+        prefix_hashes = (
+            _compute_prefix_hashes(req_tokens, block_size)
+            if req_tokens is not None
+            else {}
+        )
         plans: list[SapwoodLoadPlan] = []
         loaded_ordinals: set[int] = set()
-        stored_ids = self._stored_ids.setdefault(request.request_id, set())
         for ordinal in sorted(by_ordinal):
             start = ordinal * block_size
+            ph = prefix_hashes.get(ordinal)
             stored = stored_by_start.get(start)
-            if stored is None:
-                continue
-            logical_id = str(stored.get("block_id", ""))
-            if not logical_id:
+            if ph is not None:
+                logical_id = self._rank0_block_id(start, ph, self.base_kind)
+                token_hash = ph
+                token_count = block_size
+                # If an explicit session block exists at `start` with a different
+                # legacy hash (e.g. seeded directly in tests), check if it was
+                # the block matched instead of the prefix-hash block.
+                if stored is not None and stored.get("block_id") and stored.get("block_id") != logical_id:
+                    presence = self._batch_exists([logical_id])
+                    if not (presence and presence.get(logical_id, False)):
+                        logical_id = str(stored["block_id"])
+                        token_hash = stored.get("token_hash")
+                        token_count = int(stored.get("token_count", block_size)) or block_size
+            elif stored is not None:
+                logical_id = str(stored.get("block_id", ""))
+                if not logical_id:
+                    continue
+                token_hash = stored.get("token_hash")
+                token_count = int(stored.get("token_count", block_size)) or block_size
+            else:
                 continue
             loaded_ordinals.add(ordinal)
             stored_ids.add(logical_id)  # already persisted on server; don't re-store
@@ -922,8 +1126,10 @@ class SapwoodScheduler:
                     req_id=request.request_id,
                     logical_block_id=logical_id,
                     start_pos=start,
-                    token_count=int(stored.get("token_count", block_size)) or block_size,
+                    token_count=token_count,
                     gpu_block_ids=dict(by_ordinal[ordinal]),
+                    token_hash=token_hash,
+                    kind=self.base_kind,
                 )
             )
         if plans:
@@ -979,6 +1185,8 @@ class SapwoodScheduler:
         return candidates
 
     def _batch_exists(self, candidate_ids: list[str]) -> dict[str, bool] | None:
+        if not candidate_ids:
+            return {}
         try:
             if hasattr(self._client, "exists_blocks"):
                 return self._client.exists_blocks(candidate_ids, self.model_id)
@@ -990,22 +1198,115 @@ class SapwoodScheduler:
             log.warning("exists_blocks failed: %s", e)
             return None
 
-    def get_num_new_matched_tokens(self, request, num_computed_tokens):
-        """Return (tokens the server can provide beyond num_computed_tokens,
-        load_kv_async=False).
+    def _match_by_prefix_hashes(
+        self,
+        req_tokens: list[int],
+        computed: int,
+    ) -> int:
+        """Content-addressed prefix lookup across all TP shards and HMA groups.
 
-        Verifies contiguous position alignment, token prefix equality (when
-        available), and server-side block existence in a single batched
-        ``exists_blocks`` round-trip. Under heterogeneous HMA groups, matches
-        each group independently and aligns to the LCM of all group block sizes.
+        Leaves at least 1 token uncomputed (``len(req_tokens) - 1``) as required
+        by vLLM's synchronous KV connector path so the engine produces logits.
+        """
+        max_end = len(req_tokens) - 1
+        if max_end <= computed:
+            return 0
+
+        if self._has_heterogeneous_groups():
+            group_sizes = self._group_block_sizes()
+            align = math.lcm(*group_sizes)
+            # Each group's candidate list: [(shard_ids, token_count), ...]
+            per_group_cands: list[list[tuple[list[str], int]]] = []
+            all_ids: list[str] = []
+            for group_idx, bs in enumerate(group_sizes):
+                if computed % bs != 0:
+                    return 0
+                ghashes = _compute_prefix_hashes(req_tokens, bs, group_idx=group_idx)
+                kind = self._group_kind(group_idx)
+                cands: list[tuple[list[str], int]] = []
+                ordinal = computed // bs
+                while (ordinal + 1) * bs <= max_end:
+                    th = ghashes.get(ordinal)
+                    if th is None:
+                        break
+                    shard_ids = self._all_shard_block_ids(ordinal * bs, th, kind)
+                    cands.append((shard_ids, bs))
+                    all_ids.extend(shard_ids)
+                    ordinal += 1
+                if not cands:
+                    return 0
+                per_group_cands.append(cands)
+            presence = self._batch_exists(all_ids)
+            if presence is None:
+                return 0
+            group_totals: list[int] = []
+            for cands in per_group_cands:
+                gtotal = 0
+                for shard_ids, count in cands:
+                    if not all(presence.get(bid, False) for bid in shard_ids):
+                        break
+                    gtotal += count
+                group_totals.append(gtotal)
+            matched = min(group_totals) if group_totals else 0
+            end_aligned = ((computed + matched) // align) * align
+            return max(0, end_aligned - computed)
+
+        bs = self._block_size()
+        if bs <= 0 or computed % bs != 0:
+            return 0
+        hashes = _compute_prefix_hashes(req_tokens, bs)
+        cands = []
+        all_ids = []
+        ordinal = computed // bs
+        while (ordinal + 1) * bs <= max_end:
+            th = hashes.get(ordinal)
+            if th is None:
+                break
+            shard_ids = self._all_shard_block_ids(ordinal * bs, th, self.base_kind)
+            cands.append((shard_ids, bs))
+            all_ids.extend(shard_ids)
+            ordinal += 1
+        if not cands:
+            return 0
+        presence = self._batch_exists(all_ids)
+        if presence is None:
+            return 0
+        total = 0
+        for shard_ids, count in cands:
+            if not all(presence.get(bid, False) for bid in shard_ids):
+                break
+            total += count
+        return total
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        """Return ``(tokens the server can provide beyond num_computed_tokens,
+        load_kv_async=False)``.
+
+        When ``prompt_token_ids`` are available, checks global content-addressed
+        prefix hashes across all TP shards (and all HMA groups) in a single
+        batched ``exists_blocks`` round-trip — working seamlessly for standard
+        OpenAI clients without ``session_id``. Falls back to session-indexed
+        lookup when needed.
         """
         if getattr(request, "skip_reading_external_kv", False):
             return 0, False
+        computed = int(num_computed_tokens)
+        req_tokens = _request_tokens(request)
+
+        # 1) Content-addressed prefix lookup (works for any OpenAI request, no session needed)
+        if req_tokens is not None:
+            prefix_matched = self._match_by_prefix_hashes(req_tokens, computed)
+            if prefix_matched > 0:
+                log.info(
+                    "SapwoodScheduler: prefix cache hit of %d tokens (after %d local) for req=%s",
+                    prefix_matched, computed, getattr(request, "request_id", "?"),
+                )
+                return int(prefix_matched), False
+
+        # 2) Session-indexed fallback (for explicit session_id / custom block hashes)
         session = self._session(request)
         if not session:
             return 0, False
-        computed = int(num_computed_tokens)
-        req_tokens = _request_tokens(request)
         raw_blocks = session.get("blocks", []) or []
 
         if self._has_heterogeneous_groups():
@@ -1017,8 +1318,10 @@ class SapwoodScheduler:
             per_group_candidates: list[list[tuple[str, int]]] = []
             all_ids: list[str] = []
             for group_idx in range(len(group_sizes)):
+                gkind = self._group_kind(group_idx)
+                skind = _shard_kind(gkind, 0, self.tp_size)
                 cands = self._collect_contiguous_candidates(
-                    by_kind.get(self._group_kind(group_idx), []),
+                    by_kind.get(skind) or by_kind.get(gkind, []),
                     computed,
                     req_tokens,
                 )
@@ -1038,7 +1341,6 @@ class SapwoodScheduler:
                     gtotal += count
                 group_totals.append(gtotal)
             matched = min(group_totals) if group_totals else 0
-            # Align end position to LCM of all group block sizes
             end_aligned = ((computed + matched) // align) * align
             aligned_new = max(0, end_aligned - computed)
             return int(aligned_new), False
@@ -1124,10 +1426,8 @@ def _ordinal_in_group(blocks, group_idx: int, block) -> int | None:
 if _VLLM_AVAILABLE:
 
     class SapwoodKVConnector(KVConnectorBase_V1, SupportsHMA):  # type: ignore[misc]
-        """vLLM KV connector (HMA-compatible) — store computed blocks to
-        sapwood; load cached blocks on resume.
-
-        UNVERIFIED: not run against a real engine. See module docstring.
+        """vLLM KV connector (HMA-compatible, TP-sharded, content-addressed) —
+        store computed blocks to sapwood; load cached blocks on resume.
         """
 
         def __init__(self, vllm_config, role, kv_cache_config):

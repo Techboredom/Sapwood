@@ -39,6 +39,7 @@ from sapwood.vllm_adapter import (
     SapwoodConnectorMetadata,
     SapwoodScheduler,
     SapwoodWorker,
+    _compute_prefix_hashes,
     _read_server_config,
     _resolve_block_dim,
 )
@@ -581,7 +582,10 @@ class TestVllmAdapterFixes:
             sched.update_state_after_alloc(req, fake_blocks, num_external_tokens=4)
             meta = sched.build_connector_meta(None)
             assert [p.logical_block_id for p in meta.load_plan] == [b0]
-            assert [p.logical_block_id for p in meta.store_plan] == [b1]
+            expected_b1 = block_id_for(
+                MODEL, 4, _compute_prefix_hashes([1, 2, 3, 4, 5, 6, 7, 8], 4)[1], "kv"
+            )
+            assert [p.logical_block_id for p in meta.store_plan] == [expected_b1]
             assert meta.store_plan[0].session_id == "sess-v"
             assert meta.store_plan[0].tokens == [5, 6, 7, 8]
 
