@@ -233,6 +233,7 @@ def test_client_transparently_reconnects_after_server_restart(tmp_path):
             sid = client.create_session(MODEL)["session_id"]
             srv1.stop()
             t1.join(timeout=2.0)
+            assert not t1.is_alive()
 
             svc2 = CacheService(BlockStore(tmp_path), SessionIndex(tmp_path))
             srv2 = CacheServer(svc2, host="127.0.0.1", port=port)

@@ -426,6 +426,12 @@ class CacheServer:
     def serve_forever(self) -> None:
         while self._running:
             try:
+                ready, _, _ = select.select([self._sock, self._stop_r], [], [])
+            except (OSError, ValueError):
+                break
+            if not self._running or self._stop_r in ready:
+                break
+            try:
                 conn, addr = self._sock.accept()
             except OSError:
                 break
@@ -550,6 +556,10 @@ class CacheServer:
         self._running = False
         try:
             self._stop_w.sendall(b"\x00")
+        except OSError:
+            pass
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
         try:
