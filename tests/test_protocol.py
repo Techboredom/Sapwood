@@ -192,3 +192,92 @@ def test_resume_session_end_to_end(server):
         # verify the loaded bytes are real
         for meta, payload in resumed:
             assert isinstance(payload, bytes) and payload
+
+
+def test_client_transparently_reconnects_after_server_idle_close(tmp_path):
+    """If the server closes an idle persistent socket, the next RPC reconnects transparently."""
+    store = BlockStore(tmp_path)
+    sessions = SessionIndex(tmp_path)
+    svc = CacheService(store, sessions)
+    srv = CacheServer(svc, host="127.0.0.1", port=0, idle_timeout=0.05)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with KVCacheClient("127.0.0.1", srv.port, timeout=5) as client:
+            sid = client.create_session(MODEL)["session_id"]
+            # Wait for the server's idle timeout to close the TCP socket
+            deadline = time.monotonic() + 2.0
+            while srv._connections > 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert srv._connections == 0
+            # Next call must transparently reconnect instead of raising ConnectionError
+            got = client.get_session(sid)
+            assert got["session_id"] == sid
+            assert client.ping() is True
+    finally:
+        srv.stop()
+
+
+def test_client_transparently_reconnects_after_server_restart(tmp_path):
+    """If sapwood-kv restarts on the same address, a persistent client recovers on the next RPC."""
+    store = BlockStore(tmp_path)
+    sessions = SessionIndex(tmp_path)
+    svc = CacheService(store, sessions)
+    srv1 = CacheServer(svc, host="127.0.0.1", port=0)
+    port = srv1.port
+    t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+    t1.start()
+    srv2 = None
+    try:
+        with KVCacheClient("127.0.0.1", port, timeout=5) as client:
+            sid = client.create_session(MODEL)["session_id"]
+            srv1.stop()
+            t1.join(timeout=2.0)
+
+            svc2 = CacheService(BlockStore(tmp_path), SessionIndex(tmp_path))
+            srv2 = CacheServer(svc2, host="127.0.0.1", port=port)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+
+            got = client.get_session(sid)
+            assert got["session_id"] == sid
+    finally:
+        srv1.stop()
+        if srv2 is not None:
+            srv2.stop()
+
+
+def test_client_fresh_connection_close_does_not_retry_loop():
+    """A fresh connection closed immediately by the peer fails fast without looping."""
+    accepts = 0
+    stop = threading.Event()
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    port = srv_sock.getsockname()[1]
+    srv_sock.listen(8)
+    srv_sock.settimeout(0.2)
+
+    def _drop_all():
+        nonlocal accepts
+        while not stop.is_set():
+            try:
+                conn, _ = srv_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            accepts += 1
+            conn.close()
+
+    t = threading.Thread(target=_drop_all, daemon=True)
+    t.start()
+    try:
+        client = KVCacheClient("127.0.0.1", port, timeout=5)
+        with pytest.raises(ConnectionError):
+            client.ping()
+        assert accepts == 1
+    finally:
+        stop.set()
+        srv_sock.close()
+        t.join(timeout=2.0)

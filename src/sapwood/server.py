@@ -395,6 +395,7 @@ class CacheServer:
         auth_token: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
         handshake_timeout: float = 15.0,
+        idle_timeout: float = 120.0,
     ):
         if auth_token is not None and auth_token == "":
             raise ValueError("auth_token must not be empty (use None to disable)")
@@ -405,6 +406,7 @@ class CacheServer:
         self.auth_token = auth_token
         self.ssl_context = ssl_context
         self.handshake_timeout = float(handshake_timeout)
+        self.idle_timeout = max(0.01, float(idle_timeout))
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((host, port))
@@ -429,6 +431,10 @@ class CacheServer:
                 break
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except OSError:
                 pass
             with self._conns_lock:
@@ -475,12 +481,12 @@ class CacheServer:
 
             authenticated = self.auth_token is None
             with conn:
-                conn.settimeout(120.0)
+                conn.settimeout(self.idle_timeout)
                 while self._running:
                     # SSLSocket may buffer decrypted bytes internally that select() won't see.
                     has_pending = hasattr(conn, "pending") and conn.pending() > 0
                     if not has_pending:
-                        ready, _, _ = select.select([conn, self._stop_r], [], [], 120.0)
+                        ready, _, _ = select.select([conn, self._stop_r], [], [], self.idle_timeout)
                         if not ready or self._stop_r in ready or not self._running:
                             break
                     reply = recv_message(conn)

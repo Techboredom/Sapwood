@@ -137,9 +137,10 @@ class KVCacheClient:
     sends one frame and blocks for the reply. Batch verbs (``exists_blocks``,
     ``load_blocks``) carry multiple block lookups or payloads in a single
     round-trip. Supports optional TLS (including mTLS) and shared-secret
-    ``auth`` handshake on connect. On any transport error or timeout the
-    socket is closed so the next call reconnects cleanly rather than reusing
-    a desynchronized stream.
+    ``auth`` handshake on connect. If a reused persistent connection was closed
+    by the server (e.g. idle timeout or pod restart), ``_request`` transparently
+    reconnects once and retries; on any error over a fresh connection (or on
+    timeout) the socket is closed and the error is propagated immediately.
     """
 
     def __init__(
@@ -216,6 +217,10 @@ class KVCacheClient:
                 raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
+            try:
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
             sock: socket.socket = raw
             if self.tls:
                 try:
@@ -267,24 +272,34 @@ class KVCacheClient:
 
     def _request(self, header: dict, payload: bytes = b"") -> tuple[dict, bytes]:
         with self._lock:
-            sock = self._ensure()
-            try:
-                send_message(sock, header, payload)
-                reply = recv_message(sock)
-            except BaseException:
-                self.close()
-                raise
-            if reply is None:
-                self.close()
-                raise ConnectionError("server closed the connection")
-            resp_header, resp_payload = reply
-            if resp_header.get("type") == "error":
-                msg = resp_header.get("message", "server error")
-                if resp_header.get("code") == "unauthorized":
+            for attempt in range(2):
+                reused = self._sock is not None
+                sock = self._ensure()
+                try:
+                    send_message(sock, header, payload)
+                    reply = recv_message(sock)
+                except (ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
                     self.close()
-                    raise AuthenticationError(msg)
-                raise RuntimeError(msg)
-            return resp_header, resp_payload
+                    if reused and attempt == 0:
+                        continue
+                    raise
+                except BaseException:
+                    self.close()
+                    raise
+                if reply is None:
+                    self.close()
+                    if reused and attempt == 0:
+                        continue
+                    raise ConnectionError("server closed the connection")
+                resp_header, resp_payload = reply
+                if resp_header.get("type") == "error":
+                    msg = resp_header.get("message", "server error")
+                    if resp_header.get("code") == "unauthorized":
+                        self.close()
+                        raise AuthenticationError(msg)
+                    raise RuntimeError(msg)
+                return resp_header, resp_payload
+            raise ConnectionError("server closed the connection")  # pragma: no cover
 
     # control / lifecycle
     def ping(self) -> bool:
