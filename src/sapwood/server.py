@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import json
 import logging
 import os
 import select
@@ -22,6 +23,7 @@ import sys
 import threading
 
 from .protocol import (
+    MAX_HEADER_BYTES,
     MAX_PAYLOAD_BYTES,
     KVCacheClient,
     build_server_ssl_context,
@@ -194,25 +196,43 @@ class CacheService:
         payload_chunks: list[bytes] = []
         offset = 0
         defer_rest = False
+        truncated = False
+        header_bytes = len(b'{"type":"loaded_blocks","blocks":[],"truncated":true}')
+
+        def _entry_bytes(obj: dict) -> int:
+            return len(json.dumps(obj, separators=(",", ":")).encode("utf-8")) + 1
 
         for bid in raw_ids:
             if defer_rest:
-                entries.append({"block_id": bid, "found": False, "deferred": True})
+                stub = {"block_id": bid, "found": False, "deferred": True}
+                stub_bytes = _entry_bytes(stub)
+                if header_bytes + stub_bytes > MAX_HEADER_BYTES:
+                    truncated = True
+                    break
+                entries.append(stub)
+                header_bytes += stub_bytes
                 continue
             try:
                 safe_id = validate_block_id(bid)
                 meta, payload = self.store.load(safe_id, model_id)
             except BlockCorruptedError as e:
                 log.error("corrupted block in batch load (%s): %s", bid, e)
-                entries.append({"block_id": bid, "found": False, "corrupted": True})
+                err_entry = {"block_id": bid, "found": False, "corrupted": True}
+                err_bytes = _entry_bytes(err_entry)
+                if header_bytes + err_bytes > MAX_HEADER_BYTES:
+                    truncated = True
+                    break
+                entries.append(err_entry)
+                header_bytes += err_bytes
                 continue
             except BlockNotFoundError:
-                entries.append({"block_id": bid, "found": False})
-                continue
-
-            if offset + len(payload) > MAX_PAYLOAD_BYTES:
-                entries.append({"block_id": safe_id, "found": False, "deferred": True})
-                defer_rest = True
+                miss_entry = {"block_id": bid, "found": False}
+                miss_bytes = _entry_bytes(miss_entry)
+                if header_bytes + miss_bytes > MAX_HEADER_BYTES:
+                    truncated = True
+                    break
+                entries.append(miss_entry)
+                header_bytes += miss_bytes
                 continue
 
             entry: dict = {
@@ -230,11 +250,30 @@ class CacheService:
                 entry["tokens"] = meta["tokens"]
             if "crc32" in meta:
                 entry["crc32"] = meta["crc32"]
+            entry_bytes = _entry_bytes(entry)
+
+            if (offset + len(payload) > MAX_PAYLOAD_BYTES) or (
+                header_bytes + entry_bytes > MAX_HEADER_BYTES
+            ):
+                stub = {"block_id": safe_id, "found": False, "deferred": True}
+                stub_bytes = _entry_bytes(stub)
+                defer_rest = True
+                if header_bytes + stub_bytes > MAX_HEADER_BYTES:
+                    truncated = True
+                    break
+                entries.append(stub)
+                header_bytes += stub_bytes
+                continue
+
             entries.append(entry)
+            header_bytes += entry_bytes
             payload_chunks.append(payload)
             offset += len(payload)
 
-        return {"type": "loaded_blocks", "blocks": entries}, b"".join(payload_chunks)
+        resp: dict = {"type": "loaded_blocks", "blocks": entries}
+        if truncated:
+            resp["truncated"] = True
+        return resp, b"".join(payload_chunks)
 
     def exists_block(self, h: dict) -> tuple[dict, bytes]:
         block_id = h.get("block_id")
@@ -540,8 +579,10 @@ class CacheServer:
 
                     resp_header, resp_payload = self.service.dispatch(header, payload)
                     send_message(conn, resp_header, resp_payload)
-        except (socket.timeout, ConnectionError, ValueError, ssl.SSLError, OSError):
+        except (socket.timeout, ConnectionError, ssl.SSLError, OSError):
             pass
+        except ValueError as e:
+            log.warning("protocol error from %s:%s: %s", addr[0], addr[1], e)
         except Exception:
             log.exception("connection handler error")
         finally:

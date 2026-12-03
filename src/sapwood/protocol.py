@@ -126,6 +126,38 @@ def send_message(sock: socket.socket, header: dict, payload: bytes = b"") -> Non
         sock.sendall(payload)
 
 
+def _chunk_ids_by_header_budget(
+    block_ids: list[str],
+    *,
+    base_overhead: int,
+    per_id_overhead: int,
+    max_header_bytes: int | None = None,
+) -> list[list[str]]:
+    """Split *block_ids* into chunks whose JSON headers fit within
+    ``MAX_HEADER_BYTES``.
+
+    Always places at least one ID in each chunk so callers make progress even
+    if a single ID is unusually long.
+    """
+    limit = MAX_HEADER_BYTES if max_header_bytes is None else max_header_bytes
+    budget = max(1, limit - base_overhead)
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_bytes = 0
+    for bid in block_ids:
+        entry_bytes = len(json.dumps(bid, separators=(",", ":")).encode("utf-8")) + per_id_overhead
+        if cur and cur_bytes + entry_bytes > budget:
+            chunks.append(cur)
+            cur = [bid]
+            cur_bytes = entry_bytes
+        else:
+            cur.append(bid)
+            cur_bytes += entry_bytes
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
@@ -379,15 +411,30 @@ class KVCacheClient:
         return bool(resp.get("found"))
 
     def exists_blocks(self, block_ids: list[str], model_id: str | None = None) -> dict[str, bool]:
-        """Batch existence check in a single round-trip."""
+        """Batch existence check, auto-chunking to stay within ``MAX_HEADER_BYTES``."""
         if not block_ids:
             return {}
-        h: dict = {"type": "exists_blocks", "block_ids": list(block_ids)}
+        unique_ids = list(dict.fromkeys(block_ids))
+        base_h: dict = {"type": "exists_blocks", "block_ids": []}
         if model_id:
-            h["model_id"] = model_id
-        resp, _ = self._request(h)
-        found = resp.get("found") or {}
-        return {bid: bool(found.get(bid, False)) for bid in block_ids}
+            base_h["model_id"] = model_id
+        req_base = len(json.dumps(base_h, separators=(",", ":")).encode("utf-8"))
+        resp_base = len(b'{"type":"exists_blocks_resp","found":{}}')
+        chunks = _chunk_ids_by_header_budget(
+            unique_ids,
+            base_overhead=max(req_base, resp_base) + 16,
+            per_id_overhead=8,  # covers ':false,' in exists_blocks_resp
+        )
+        merged: dict[str, bool] = {}
+        for chunk in chunks:
+            h: dict = {"type": "exists_blocks", "block_ids": chunk}
+            if model_id:
+                h["model_id"] = model_id
+            resp, _ = self._request(h)
+            chunk_found = resp.get("found") or {}
+            for bid in chunk:
+                merged[bid] = bool(chunk_found.get(bid, False))
+        return {bid: merged.get(bid, False) for bid in block_ids}
 
     def store_block(self, *, block_id: str, model_id: str, start_pos: int, kind: str,
                     token_hash: str, token_count: int, session_id: str | None,
@@ -423,43 +470,61 @@ class KVCacheClient:
         block_ids: list[str],
         model_id: str | None = None,
     ) -> dict[str, tuple[dict, bytes]]:
-        """Batch-load multiple blocks in a single round-trip (auto-chunking if
-        the combined payloads exceed ``MAX_PAYLOAD_BYTES``).
+        """Batch-load multiple blocks (auto-chunking to stay within both
+        ``MAX_HEADER_BYTES`` and ``MAX_PAYLOAD_BYTES``).
 
         Returns a dict mapping each found ``block_id`` to ``(meta, payload)``
         in the order requested.
         """
         if not block_ids:
             return {}
+        unique_ids = list(dict.fromkeys(block_ids))
+        base_h: dict = {"type": "load_blocks", "block_ids": []}
+        if model_id:
+            base_h["model_id"] = model_id
+        req_base = len(json.dumps(base_h, separators=(",", ":")).encode("utf-8"))
+        resp_base = len(b'{"type":"loaded_blocks","blocks":[],"truncated":true}')
+        chunks = _chunk_ids_by_header_budget(
+            unique_ids,
+            base_overhead=max(req_base, resp_base) + 16,
+            per_id_overhead=56,  # covers '{"block_id":...,"found":false,"deferred":true},'
+        )
         out: dict[str, tuple[dict, bytes]] = {}
-        remaining = list(block_ids)
-        while remaining:
-            h: dict = {"type": "load_blocks", "block_ids": remaining}
-            if model_id:
-                h["model_id"] = model_id
-            resp, blob = self._request(h)
-            deferred: list[str] = []
-            progressed = False
-            for entry in resp.get("blocks") or []:
-                bid = entry.get("block_id")
-                if not bid:
-                    continue
-                if entry.get("deferred"):
-                    deferred.append(bid)
-                    continue
-                progressed = True
-                if not entry.get("found"):
-                    continue
-                off = int(entry.get("offset", 0))
-                length = int(entry.get("length", 0))
-                meta = {k: v for k, v in entry.items() if k not in ("offset", "length")}
-                out[bid] = (meta, blob[off:off + length])
-            if not deferred:
-                break
-            if not progressed:
-                # Single block exceeded MAX_PAYLOAD_BYTES; avoid infinite loop
-                break
-            remaining = deferred
+        for chunk in chunks:
+            remaining = list(chunk)
+            while remaining:
+                h: dict = {"type": "load_blocks", "block_ids": remaining}
+                if model_id:
+                    h["model_id"] = model_id
+                resp, blob = self._request(h)
+                deferred: list[str] = []
+                seen: set[str] = set()
+                progressed = False
+                for entry in resp.get("blocks") or []:
+                    bid = entry.get("block_id")
+                    if not bid:
+                        continue
+                    seen.add(bid)
+                    if entry.get("deferred"):
+                        deferred.append(bid)
+                        continue
+                    progressed = True
+                    if not entry.get("found"):
+                        continue
+                    off = int(entry.get("offset", 0))
+                    length = int(entry.get("length", 0))
+                    meta = {k: v for k, v in entry.items() if k not in ("offset", "length")}
+                    out[bid] = (meta, blob[off:off + length])
+                if resp.get("truncated"):
+                    for bid in remaining:
+                        if bid not in seen:
+                            deferred.append(bid)
+                if not deferred:
+                    break
+                if not progressed:
+                    # Single block exceeded MAX_PAYLOAD_BYTES or MAX_HEADER_BYTES; avoid infinite loop
+                    break
+                remaining = deferred
         return out
 
     def delete_block(self, block_id: str, model_id: str | None = None) -> bool:

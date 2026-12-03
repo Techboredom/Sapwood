@@ -82,7 +82,7 @@ from .storage import block_id_for
 
 log = logging.getLogger("sapwood.vllm_adapter")
 
-_IO_ERRORS = (RuntimeError, ConnectionError, OSError, TimeoutError)
+_IO_ERRORS = (RuntimeError, ConnectionError, OSError, TimeoutError, ValueError)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -1256,7 +1256,6 @@ class SapwoodScheduler:
             return 0
         hashes = _compute_prefix_hashes(req_tokens, bs)
         cands = []
-        all_ids = []
         ordinal = computed // bs
         while (ordinal + 1) * bs <= max_end:
             th = hashes.get(ordinal)
@@ -1264,18 +1263,23 @@ class SapwoodScheduler:
                 break
             shard_ids = self._all_shard_block_ids(ordinal * bs, th, self.base_kind)
             cands.append((shard_ids, bs))
-            all_ids.extend(shard_ids)
             ordinal += 1
         if not cands:
             return 0
-        presence = self._batch_exists(all_ids)
-        if presence is None:
-            return 0
+        # Query in prefix-order windows sized to fit a single protocol frame so
+        # long prompts short-circuit on the first cache miss.
+        batch_blocks = max(1, 512 // max(1, self.tp_size))
         total = 0
-        for shard_ids, count in cands:
-            if not all(presence.get(bid, False) for bid in shard_ids):
-                break
-            total += count
+        for start_i in range(0, len(cands), batch_blocks):
+            batch = cands[start_i:start_i + batch_blocks]
+            batch_ids = [bid for shard_ids, _ in batch for bid in shard_ids]
+            presence = self._batch_exists(batch_ids)
+            if presence is None:
+                return total
+            for shard_ids, count in batch:
+                if not all(presence.get(bid, False) for bid in shard_ids):
+                    return total
+                total += count
         return total
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):

@@ -12,6 +12,7 @@ import types
 
 import pytest
 
+import sapwood.protocol as protocol_mod
 import sapwood.server as server_mod
 from sapwood.config import ClientConfig, ServerConfig
 from sapwood.connector import KVResumeManager
@@ -177,6 +178,176 @@ class TestBatchProtocol:
             assert matched == 16 and is_async is False
             assert sched_reqs == ["session_get", "exists_blocks"]
             sched.shutdown()
+        finally:
+            server.stop()
+
+    def test_exists_blocks_auto_chunks_on_header_limit(self, tmp_path):
+        # 1,500 SHA-256 block IDs exceed the 64 KiB MAX_HEADER_BYTES limit in a
+        # single JSON frame (~100 KiB request / ~110 KiB response).
+        server, _, _ = _start_server(tmp_path)
+        try:
+            with KVCacheClient("127.0.0.1", server.port, timeout=10.0) as client:
+                ids = [block_id_for(MODEL, i * 16, f"hdr-{i}", "prefix") for i in range(1500)]
+                present_indices = {0, 450, 900, 1499}
+                for idx in present_indices:
+                    client.store_block(
+                        block_id=ids[idx],
+                        model_id=MODEL,
+                        start_pos=idx * 16,
+                        kind="prefix",
+                        token_hash=f"hdr-{idx}",
+                        token_count=16,
+                        session_id=None,
+                        payload=b"ok",
+                    )
+
+                calls = 0
+                orig_req = client._request
+
+                def spy_req(header, payload=b""):
+                    nonlocal calls
+                    if header.get("type") == "exists_blocks":
+                        calls += 1
+                    return orig_req(header, payload)
+
+                client._request = spy_req
+                presence = client.exists_blocks(ids, MODEL)
+                assert calls >= 2
+                assert len(presence) == len(ids)
+                for idx, bid in enumerate(ids):
+                    assert presence[bid] is (idx in present_indices)
+        finally:
+            server.stop()
+
+    def test_load_blocks_auto_chunks_on_header_limit(self, tmp_path, monkeypatch):
+        # Force a small MAX_HEADER_BYTES on both client and server so that both
+        # the request batching and the server's loaded_blocks response metadata
+        # (including tokens) must auto-chunk across multiple frames.
+        monkeypatch.setattr(protocol_mod, "MAX_HEADER_BYTES", 1024)
+        monkeypatch.setattr(server_mod, "MAX_HEADER_BYTES", 1024)
+        server, _, _ = _start_server(tmp_path)
+        try:
+            with KVCacheClient("127.0.0.1", server.port, timeout=10.0) as client:
+                ids = []
+                for i in range(20):
+                    bid = block_id_for(MODEL, i * 16, f"lhdr-{i}", "prefix")
+                    ids.append(bid)
+                    client.store_block(
+                        block_id=bid,
+                        model_id=MODEL,
+                        start_pos=i * 16,
+                        kind="prefix",
+                        token_hash=f"lhdr-{i}",
+                        token_count=16,
+                        session_id=None,
+                        payload=f"payload-{i:02d}".encode(),
+                        tokens=list(range(i * 16, (i + 1) * 16)),
+                    )
+
+                calls = 0
+                orig_req = client._request
+
+                def spy_req(header, payload=b""):
+                    nonlocal calls
+                    if header.get("type") == "load_blocks":
+                        calls += 1
+                    return orig_req(header, payload)
+
+                client._request = spy_req
+                loaded = client.load_blocks(ids, MODEL)
+                assert calls >= 4
+                assert list(loaded.keys()) == ids
+                for i, bid in enumerate(ids):
+                    meta, blob = loaded[bid]
+                    assert blob == f"payload-{i:02d}".encode()
+                    assert meta["tokens"] == list(range(i * 16, (i + 1) * 16))
+        finally:
+            server.stop()
+
+    def test_scheduler_long_prompt_tp4_no_header_overflow_and_short_circuits(self, tmp_path):
+        # Regression for EngineCore ValueError("header too large"):
+        # TP=4 with a 5,000-token prompt (312 blocks * 4 shards = 1,248 IDs > 64 KiB).
+        from sapwood.vllm_adapter import _compute_prefix_hashes
+
+        server, _, _ = _start_server(tmp_path)
+        try:
+            kv_cfg = types.SimpleNamespace(
+                kv_cache_groups=[
+                    types.SimpleNamespace(
+                        kv_cache_spec=types.SimpleNamespace(block_size=16),
+                        layer_names=["layer.0"],
+                    )
+                ]
+            )
+            sched = SapwoodScheduler(
+                types.SimpleNamespace(parallel_config=types.SimpleNamespace(tensor_parallel_size=4)),
+                kv_cfg,
+                {
+                    "host": "127.0.0.1",
+                    "port": server.port,
+                    "timeout": 10.0,
+                    "model_id": MODEL,
+                    "kind": "kv",
+                    "tp_size": 4,
+                },
+            )
+            try:
+                prompt_tokens = list(range(5000))
+                req = types.SimpleNamespace(
+                    request_id="long-pi-req",
+                    prompt_token_ids=prompt_tokens,
+                    kv_transfer_params=None,
+                    skip_reading_external_kv=False,
+                )
+
+                exists_calls = 0
+                orig_req = sched._client._request
+
+                def spy_req(header, payload=b""):
+                    nonlocal exists_calls
+                    if header.get("type") == "exists_blocks":
+                        exists_calls += 1
+                    return orig_req(header, payload)
+
+                sched._client._request = spy_req
+
+                # 1) Cache miss must not overflow header and should short-circuit on window 1.
+                matched, is_async = sched.get_num_new_matched_tokens(req, 0)
+                assert matched == 0 and is_async is False
+                assert exists_calls == 1
+
+                # 2) Store 200 blocks (3,200 tokens) across all 4 TP shards (>1 window).
+                hashes = _compute_prefix_hashes(prompt_tokens, 16)
+                with KVCacheClient("127.0.0.1", server.port, timeout=10.0) as writer:
+                    for ordinal in range(200):
+                        th = hashes[ordinal]
+                        for r in range(4):
+                            kind = f"kv:tp{r}of4"
+                            bid = block_id_for(MODEL, ordinal * 16, th, kind)
+                            writer.store_block(
+                                block_id=bid,
+                                model_id=MODEL,
+                                start_pos=ordinal * 16,
+                                kind=kind,
+                                token_hash=th,
+                                token_count=16,
+                                session_id=None,
+                                payload=b"x",
+                            )
+
+                exists_calls = 0
+                matched, is_async = sched.get_num_new_matched_tokens(req, 0)
+                assert matched == 200 * 16 and is_async is False
+                assert exists_calls == 2
+
+                # 3) Even if the client raises ValueError, _batch_exists degrades to a miss.
+                def boom(ids, model_id=None):
+                    raise ValueError("header too large")
+
+                sched._client.exists_blocks = boom
+                assert sched._batch_exists(["a", "b"]) is None
+            finally:
+                sched.shutdown()
         finally:
             server.stop()
 
