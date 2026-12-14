@@ -44,7 +44,9 @@ spec:
             - name: SAPWOOD_PROXY_PORT
               value: "8000"
             - name: SAPWOOD_PROXY_UPSTREAM
-              value: "http://vllm-inkling2:8000"
+              value: "http://vllm-inkling2.vllm.svc.cluster.local:8000"
+            - name: SAPWOOD_PROXY_UPSTREAMS
+              value: "inkling-2-mini=http://vllm-inkling2.vllm.svc.cluster.local:8000,qwen4-35b-a3b=http://qwen4-35b-a3b.vllm.svc.cluster.local:8000"
             # 0 = auto-discover max_model_len from upstream /v1/models
             - name: SAPWOOD_PROXY_MAX_CONTEXT_TOKENS
               value: "0"

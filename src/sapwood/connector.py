@@ -4,8 +4,8 @@ Transport-agnostic and dependency-free: works against the framed TCP protocol
 (``protocol.py``) and the disk store (``storage.py``). Fully testable without
 a GPU or a model.
 
-The vLLM plugin itself is a thin integration layer documented in
-``vllm_adapter.py``; it is not available here and is not verified.
+The vLLM plugin itself is a thin integration layer in ``vllm_adapter.py``
+(``SapwoodKVConnector``).
 """
 
 from __future__ import annotations

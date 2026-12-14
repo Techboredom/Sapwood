@@ -390,8 +390,9 @@ class _MockVLLMServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, max_model_len: int = 1600):
+    def __init__(self, max_model_len: int = 1600, model_id: str = "inkling-2-mini"):
         self.max_model_len = max_model_len
+        self.model_id = model_id
         self.received_chats: list[dict[str, Any]] = []
         self.tokenize_calls: int = 0
         self.models_calls: int = 0
@@ -438,7 +439,7 @@ class _MockVLLMHandler(BaseHTTPRequestHandler):
                     "object": "list",
                     "data": [
                         {
-                            "id": "inkling-2-mini",
+                            "id": self.server.model_id,
                             "object": "model",
                             "max_model_len": self.server.max_model_len,
                         }
@@ -930,3 +931,90 @@ def test_proxy_http_middle_truncates_oversized_single_tool_and_sets_header(proxy
     assert "LOG_FOOTER_EXIT_0" in forwarded_tool
     assert "Sapwood truncated" in forwarded_tool
     assert len(forwarded_tool) < len(giant_tool)
+
+
+def test_parse_model_upstreams_formats():
+    from sapwood.proxy import parse_model_upstreams
+
+    assert parse_model_upstreams("") == {}
+    assert parse_model_upstreams(
+        "inkling-2-mini=http://vllm-inkling2:8000/, qwen4-35b-a3b=http://qwen4-35b-a3b.vllm.svc:8000"
+    ) == {
+        "inkling-2-mini": "http://vllm-inkling2:8000",
+        "qwen4-35b-a3b": "http://qwen4-35b-a3b.vllm.svc:8000",
+    }
+    assert parse_model_upstreams('{"a": "http://h1:8000/", "b": "http://h2:8000"}') == {
+        "a": "http://h1:8000",
+        "b": "http://h2:8000",
+    }
+    with pytest.raises(ValueError):
+        parse_model_upstreams("missing-equals")
+
+
+def test_multi_upstream_routing_and_models_aggregation():
+    up_inkling = _MockVLLMServer(max_model_len=292736, model_id="inkling-2-mini")
+    up_qwen = _MockVLLMServer(max_model_len=32768, model_id="qwen4-35b-a3b")
+    t1 = threading.Thread(target=up_inkling.serve_forever, daemon=True)
+    t2 = threading.Thread(target=up_qwen.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+
+    cfg = ProxyConfig(
+        host="127.0.0.1",
+        port=0,
+        upstream_url=f"http://127.0.0.1:{up_inkling.port}",
+        model_upstreams={
+            "inkling-2-mini": f"http://127.0.0.1:{up_inkling.port}",
+            "qwen4-35b-a3b": f"http://127.0.0.1:{up_qwen.port}",
+        },
+        max_context_tokens=0,
+        reserve_output_tokens=256,
+        safety_margin_tokens=64,
+    )
+    proxy = SapwoodProxyServer(cfg)
+    pt = threading.Thread(target=proxy.serve_forever, daemon=True)
+    pt.start()
+    try:
+        # 1. Aggregated /v1/models lists both models with their respective limits
+        st, _, raw = _http_req(proxy.port, "GET", "/v1/models")
+        assert st == 200
+        models_data = json.loads(raw.decode("utf-8"))
+        ids = {m["id"]: m["max_model_len"] for m in models_data["data"]}
+        assert ids == {"inkling-2-mini": 292736, "qwen4-35b-a3b": 32768}
+
+        # 2. Chat requests route to the right upstream and discover the right context limit
+        st1, h1, _ = _http_req(
+            proxy.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "inkling-2-mini", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert st1 == 200
+        assert h1["x-sapwood-context-limit"] == "292736"
+        assert len(up_inkling.received_chats) == 1
+        assert len(up_qwen.received_chats) == 0
+
+        st2, h2, _ = _http_req(
+            proxy.port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "hi qwen"}]},
+        )
+        assert st2 == 200
+        assert h2["x-sapwood-context-limit"] == "32768"
+        assert len(up_inkling.received_chats) == 1
+        assert len(up_qwen.received_chats) == 1
+
+        # 3. /healthz reports configured routes
+        st_h, _, raw_h = _http_req(proxy.port, "GET", "/healthz")
+        assert st_h == 200
+        health = json.loads(raw_h.decode("utf-8"))
+        assert set(health["upstreams"].keys()) == {"inkling-2-mini", "qwen4-35b-a3b"}
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        up_inkling.shutdown()
+        up_inkling.server_close()
+        up_qwen.shutdown()
+        up_qwen.server_close()
+

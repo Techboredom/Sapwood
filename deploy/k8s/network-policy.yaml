@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sapwood-kv-allow-vllm
+  namespace: sapwood
+  labels:
+    app.kubernetes.io/name: sapwood-kv
+    app.kubernetes.io/part-of: sapwood
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sapwood-kv
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow KV cache traffic on TCP 7676 from pods in the vllm namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: vllm
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: sapwood
+      ports:
+        - protocol: TCP
+          port: 7676

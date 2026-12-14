@@ -40,7 +40,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -68,6 +68,39 @@ _HOP_BY_HOP = frozenset({
 # ---------------------------------------------------------------------------
 
 
+def parse_model_upstreams(raw: str) -> dict[str, str]:
+    """Parse ``SAPWOOD_PROXY_UPSTREAMS`` (``model=url,model2=url2`` or JSON object)."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("SAPWOOD_PROXY_UPSTREAMS JSON must be an object mapping model -> url")
+        out: dict[str, str] = {}
+        for k, v in parsed.items():
+            model = str(k).strip()
+            url = str(v).strip().rstrip("/")
+            if not model or not url:
+                raise ValueError(f"Invalid model upstream entry: {k!r}={v!r}")
+            out[model] = url
+        return out
+    out = {}
+    for entry in text.split(","):
+        part = entry.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Invalid SAPWOOD_PROXY_UPSTREAMS entry (expected model=url): {part!r}")
+        model, url = part.split("=", 1)
+        model = model.strip()
+        url = url.strip().rstrip("/")
+        if not model or not url:
+            raise ValueError(f"Invalid SAPWOOD_PROXY_UPSTREAMS entry: {part!r}")
+        out[model] = url
+    return out
+
+
 @dataclass
 class ProxyConfig:
     """Runtime settings for :class:`SapwoodProxyServer`."""
@@ -75,6 +108,8 @@ class ProxyConfig:
     host: str = "0.0.0.0"
     port: int = 8000
     upstream_url: str = "http://vllm-inkling2:8000"
+    # Optional per-model upstream routing: {"model-name": "http://host:port"}
+    model_upstreams: dict[str, str] = field(default_factory=dict)
     # 0 = auto-discover per model from upstream GET /v1/models
     max_context_tokens: int = 0
     # Fallback context limit if /v1/models does not report max_model_len
@@ -96,6 +131,12 @@ class ProxyConfig:
     tokenize_timeout: float = 15.0
     max_tracked_conversations: int = 4096
     model_cache_ttl_seconds: float = 60.0
+    # Guard against oversized request bodies (default 64 MiB; 0 disables)
+    max_request_body_bytes: int = 64 * 1024 * 1024
+    # Bound concurrent client requests handled simultaneously
+    max_connections: int = 256
+    # Optional Bearer API key for upstream vLLM (/v1/models, /tokenize)
+    upstream_api_key: str | None = None
 
     def __post_init__(self) -> None:
         if not (0 <= int(self.port) <= 65535):
@@ -114,6 +155,10 @@ class ProxyConfig:
             raise ValueError("min_recent_units must be >= 1")
         if float(self.upstream_timeout) <= 0:
             raise ValueError("upstream_timeout must be > 0")
+        if int(self.max_request_body_bytes) < 0:
+            raise ValueError("max_request_body_bytes must be >= 0")
+        if int(self.max_connections) < 1:
+            raise ValueError("max_connections must be >= 1")
 
 
 # ---------------------------------------------------------------------------
@@ -350,14 +395,24 @@ def _unit_text(unit: list[dict[str, Any]], *, max_chars: int = 0) -> str:
     return joined
 
 
+def _unit_fingerprint(unit: list[dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    h.update(_unit_text(unit, max_chars=2048).encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
 def _conversation_fingerprint(
     model: str,
     pinned: list[dict[str, Any]],
     units: list[list[dict[str, Any]]],
+    session_id: str | None = None,
 ) -> str:
     h = hashlib.sha256()
     h.update(model.encode("utf-8"))
     h.update(b"\x00")
+    if session_id:
+        h.update(session_id.encode("utf-8"))
+        h.update(b"\x00")
     for m in pinned:
         h.update(str(m.get("role", "")).encode("utf-8"))
         h.update(b":")
@@ -546,22 +601,22 @@ class ConversationWindowManager:
     def __init__(self, config: ProxyConfig):
         self.config = config
         self._lock = threading.Lock()
-        # conversation_fingerprint -> cut_index (number of leading units dropped)
-        self._cuts: OrderedDict[str, int] = OrderedDict()
+        # conversation_fingerprint -> (cut_index, cut_unit_fingerprint)
+        self._cuts: OrderedDict[str, tuple[int, str]] = OrderedDict()
 
-    def _get_cut(self, key: str) -> int:
+    def _get_cut(self, key: str) -> tuple[int, str]:
         with self._lock:
-            val = self._cuts.get(key, 0)
+            val = self._cuts.get(key, (0, ""))
             if key in self._cuts:
                 self._cuts.move_to_end(key)
             return val
 
-    def _set_cut(self, key: str, cut: int) -> None:
+    def _set_cut(self, key: str, cut: int, unit_hash: str = "") -> None:
         with self._lock:
             if cut <= 0:
                 self._cuts.pop(key, None)
                 return
-            self._cuts[key] = cut
+            self._cuts[key] = (cut, unit_hash)
             self._cuts.move_to_end(key)
             while len(self._cuts) > self.config.max_tracked_conversations:
                 self._cuts.popitem(last=False)
@@ -596,6 +651,7 @@ class ConversationWindowManager:
         tools: Any = None,
         requested_max_tokens: int | None = None,
         tokenize_fn: Callable[[list[dict[str, Any]]], int | None] | None = None,
+        session_id: str | None = None,
     ) -> WindowResult:
         """Fit *messages* within *context_limit* using hysteresis + BM25 RAG
         and deterministic middle-truncation for oversized messages.
@@ -636,10 +692,13 @@ class ConversationWindowManager:
                 truncated_messages=0,
             )
 
-        conv_key = _conversation_fingerprint(model, pinned, orig_units)
-        saved_cut = self._get_cut(conv_key)
-        # If client shortened/rewound history past saved_cut, reset
-        if saved_cut >= len(orig_units):
+        conv_key = _conversation_fingerprint(model, pinned, orig_units, session_id=session_id)
+        saved_cut, saved_cut_hash = self._get_cut(conv_key)
+        # Validate that the saved cut still points to the same conversation unit
+        # (protects against history rewinds and fingerprint collisions on short openers).
+        if saved_cut >= len(orig_units) or (
+            saved_cut > 0 and saved_cut_hash and _unit_fingerprint(orig_units[saved_cut]) != saved_cut_hash
+        ):
             saved_cut = 0
             self._set_cut(conv_key, 0)
 
@@ -737,7 +796,7 @@ class ConversationWindowManager:
                 new_cut += 1
 
             cut = new_cut
-            self._set_cut(conv_key, cut)
+            self._set_cut(conv_key, cut, _unit_fingerprint(orig_units[cut]) if cut > 0 else "")
             current_msgs = flatten(cut)
             current_est = tools_est + pinned_est + sum(unit_ests[cut:])
             current_tokens, scale = measure(current_msgs, current_est)
@@ -746,7 +805,7 @@ class ConversationWindowManager:
             # trim additional units one at a time until we fit.
             while cut < len(units) - 1 and current_tokens > input_budget:
                 cut += 1
-                self._set_cut(conv_key, cut)
+                self._set_cut(conv_key, cut, _unit_fingerprint(orig_units[cut]))
                 current_msgs = flatten(cut)
                 current_est = tools_est + pinned_est + sum(unit_ests[cut:])
                 current_tokens, scale = measure(current_msgs, current_est)
@@ -876,15 +935,21 @@ class ConversationWindowManager:
 # ---------------------------------------------------------------------------
 
 
+class _RequestTooLargeError(Exception):
+    """Raised when an incoming HTTP request body exceeds max_request_body_bytes."""
+
+
 class UpstreamClient:
     """Thin stdlib HTTP(S) helper for vLLM ``/v1/models``, ``/tokenize``, and
     streaming pass-through requests."""
 
-    def __init__(self, config: ProxyConfig):
+    def __init__(self, config: ProxyConfig, upstream_url: str | None = None):
         self.config = config
-        parsed = urlparse(config.upstream_url)
+        target_url = (upstream_url or config.upstream_url).rstrip("/")
+        parsed = urlparse(target_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"Invalid upstream_url: {config.upstream_url!r}")
+            raise ValueError(f"Invalid upstream_url: {target_url!r}")
+        self.upstream_url = target_url
         self.scheme = parsed.scheme
         self.host = parsed.hostname
         self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -892,6 +957,56 @@ class UpstreamClient:
         self._model_lock = threading.Lock()
         self._model_limits: dict[str, int] = {}
         self._model_fetched_at: float = 0.0
+
+    def _auth_headers(self, auth_header: str | None = None) -> dict[str, str]:
+        if auth_header:
+            return {"Authorization": auth_header}
+        if self.config.upstream_api_key:
+            return {"Authorization": f"Bearer {self.config.upstream_api_key}"}
+        return {}
+
+    def has_cached_model(self, model: str) -> bool:
+        with self._model_lock:
+            return model in self._model_limits
+
+    def fetch_models(self, *, auth_header: str | None = None) -> list[dict[str, Any]] | None:
+        """Fetch ``GET /v1/models`` from this upstream and refresh its limit cache."""
+        conn = None
+        try:
+            conn = self.open_connection(timeout=self.config.tokenize_timeout)
+            conn.request(
+                "GET",
+                self._full_path("/v1/models"),
+                headers=self._auth_headers(auth_header),
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                return None
+            data = json.loads(body.decode("utf-8"))
+            items = data.get("data", []) or []
+            limits: dict[str, int] = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                mid = item.get("id")
+                mlen = item.get("max_model_len")
+                if mid and isinstance(mlen, int) and mlen > 0:
+                    limits[str(mid)] = mlen
+            if limits:
+                with self._model_lock:
+                    self._model_limits = limits
+                    self._model_fetched_at = time.monotonic()
+            return [item for item in items if isinstance(item, dict)]
+        except Exception as e:
+            log.debug("failed to query upstream %s /v1/models: %s", self.upstream_url, e)
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def open_connection(self, timeout: float | None = None) -> http.client.HTTPConnection:
         t = timeout if timeout is not None else self.config.upstream_timeout
@@ -909,7 +1024,7 @@ class UpstreamClient:
             path = "/" + path
         return f"{self.base_path}{path}" if self.base_path else path
 
-    def get_context_limit(self, model: str) -> int:
+    def get_context_limit(self, model: str, *, auth_header: str | None = None) -> int:
         if self.config.max_context_tokens > 0:
             return int(self.config.max_context_tokens)
         now = time.monotonic()
@@ -924,7 +1039,11 @@ class UpstreamClient:
         conn = None
         try:
             conn = self.open_connection(timeout=self.config.tokenize_timeout)
-            conn.request("GET", self._full_path("/v1/models"))
+            conn.request(
+                "GET",
+                self._full_path("/v1/models"),
+                headers=self._auth_headers(auth_header),
+            )
             resp = conn.getresponse()
             body = resp.read()
             if resp.status == 200:
@@ -957,12 +1076,19 @@ class UpstreamClient:
         model: str,
         messages: list[dict[str, Any]],
         tools: Any = None,
+        *,
+        auth_header: str | None = None,
     ) -> int | None:
         """Query vLLM's ``POST /tokenize`` endpoint for an exact token count."""
         payload: dict[str, Any] = {"model": model, "messages": messages}
         if tools:
             payload["tools"] = tools
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw)),
+        }
+        headers.update(self._auth_headers(auth_header))
         conn = None
         try:
             conn = self.open_connection(timeout=self.config.tokenize_timeout)
@@ -970,10 +1096,7 @@ class UpstreamClient:
                 "POST",
                 self._full_path("/tokenize"),
                 body=raw,
-                headers={
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(raw)),
-                },
+                headers=headers,
             )
             resp = conn.getresponse()
             body = resp.read()
@@ -1009,9 +1132,57 @@ class SapwoodProxyServer(ThreadingHTTPServer):
 
     def __init__(self, config: ProxyConfig):
         self.config = config
-        self.upstream = UpstreamClient(config)
+        self.upstream = UpstreamClient(config, config.upstream_url)
+        by_url: dict[str, UpstreamClient] = {self.upstream.upstream_url: self.upstream}
+        self.upstreams_by_model: dict[str, UpstreamClient] = {}
+        for model_name, url in config.model_upstreams.items():
+            norm_url = url.rstrip("/")
+            client = by_url.get(norm_url)
+            if client is None:
+                client = UpstreamClient(config, norm_url)
+                by_url[norm_url] = client
+            self.upstreams_by_model[model_name] = client
+        self.all_upstreams: list[UpstreamClient] = list(by_url.values())
         self.window_manager = ConversationWindowManager(config)
+        self._conn_sem = threading.Semaphore(int(config.max_connections))
         super().__init__((config.host, config.port), _ProxyRequestHandler)
+
+    def resolve_upstream(self, model: str | None) -> UpstreamClient:
+        """Select the upstream client for *model*, falling back to default."""
+        if model:
+            direct = self.upstreams_by_model.get(model)
+            if direct is not None:
+                return direct
+            for client in self.all_upstreams:
+                if client.has_cached_model(model):
+                    return client
+        return self.upstream
+
+    def aggregate_models(self, *, auth_header: str | None = None) -> tuple[int, dict[str, Any]]:
+        """Aggregate ``GET /v1/models`` across all configured upstreams."""
+        combined: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        succeeded = 0
+        for client in self.all_upstreams:
+            items = client.fetch_models(auth_header=auth_header)
+            if items is None:
+                continue
+            succeeded += 1
+            for item in items:
+                mid = str(item.get("id") or "")
+                if mid and mid in seen_ids:
+                    continue
+                if mid:
+                    seen_ids.add(mid)
+                combined.append(item)
+        if succeeded == 0:
+            return 502, {
+                "error": {
+                    "message": "all upstream vLLM servers failed /v1/models",
+                    "type": "bad_gateway",
+                }
+            }
+        return 200, {"object": "list", "data": combined}
 
     def server_bind(self) -> None:
         # Skip HTTPServer's socket.getfqdn(host) reverse-DNS lookup which can
@@ -1044,15 +1215,21 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_request_body(self) -> bytes:
+        max_bytes = int(self.server.config.max_request_body_bytes)
         cl = self.headers.get("Content-Length")
         if cl is not None:
             try:
                 length = int(cl)
             except ValueError:
                 return b""
+            if max_bytes > 0 and length > max_bytes:
+                raise _RequestTooLargeError(
+                    f"request body too large ({length} > {max_bytes} bytes)"
+                )
             return self.rfile.read(max(0, length))
         if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
             chunks: list[bytes] = []
+            total = 0
             while True:
                 line = self.rfile.readline()
                 if not line:
@@ -1060,28 +1237,85 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 size_str = line.split(b";", 1)[0].strip()
                 if not size_str:
                     break
-                size = int(size_str, 16)
+                try:
+                    size = int(size_str, 16)
+                except ValueError:
+                    break
                 if size == 0:
                     self.rfile.readline()
                     break
+                if max_bytes > 0 and total + size > max_bytes:
+                    raise _RequestTooLargeError(
+                        f"chunked request body exceeds {max_bytes} bytes"
+                    )
                 chunks.append(self.rfile.read(size))
+                total += size
                 self.rfile.readline()
             return b"".join(chunks)
         return b""
 
     def _handle_proxy(self, method: str) -> None:
-        # Local proxy liveness probe
+        # Local proxy liveness probe (always bypasses concurrency cap)
         if method == "GET" and self.path == "/healthz":
-            self._send_json(200, {"status": "ok", "upstream": self.server.config.upstream_url})
+            health: dict[str, Any] = {"status": "ok", "upstream": self.server.config.upstream_url}
+            if self.server.config.model_upstreams:
+                health["upstreams"] = dict(self.server.config.model_upstreams)
+            self._send_json(200, health)
             return
 
-        body = self._read_request_body() if method in ("POST", "PUT", "PATCH") else b""
+        if not self.server._conn_sem.acquire(blocking=False):
+            self._send_json(
+                503,
+                {"error": {"message": "proxy concurrency limit reached", "type": "service_unavailable"}},
+            )
+            return
+        try:
+            self._handle_proxy_inner(method)
+        finally:
+            self.server._conn_sem.release()
+
+    def _handle_proxy_inner(self, method: str) -> None:
+        path_only = self.path.split("?", 1)[0]
+        auth_header = self.headers.get("Authorization")
+
+        # Aggregate /v1/models when routing across multiple distinct upstreams
+        if method == "GET" and path_only == "/v1/models" and len(self.server.all_upstreams) > 1:
+            status, payload_obj = self.server.aggregate_models(auth_header=auth_header)
+            self._send_json(status, payload_obj)
+            return
+
+        try:
+            body = self._read_request_body() if method in ("POST", "PUT", "PATCH") else b""
+        except _RequestTooLargeError as e:
+            self._send_json(413, {"error": {"message": str(e), "type": "request_too_large"}})
+            return
+
         extra_resp_headers: dict[str, str] = {}
 
+        # Parse JSON body once for both model routing and chat windowing
+        parsed_body: dict[str, Any] | None = None
+        req_model: str | None = None
+        if body:
+            try:
+                decoded = json.loads(body.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    parsed_body = decoded
+                    if decoded.get("model"):
+                        req_model = str(decoded["model"])
+            except Exception:
+                pass
+        upstream = self.server.resolve_upstream(req_model)
+
         # Intercept /v1/chat/completions to apply hysteresis sliding window + BM25 RAG
-        path_only = self.path.split("?", 1)[0]
-        if method == "POST" and path_only == "/v1/chat/completions" and body:
-            body, extra_resp_headers = self._maybe_window_chat_request(body)
+        if method == "POST" and path_only == "/v1/chat/completions" and parsed_body is not None:
+            session_id = self.headers.get("X-Sapwood-Session-Id") or None
+            body, extra_resp_headers = self._maybe_window_chat_request(
+                body,
+                upstream,
+                parsed_body=parsed_body,
+                auth_header=auth_header,
+                session_id=session_id,
+            )
 
         # Forward to upstream vLLM
         fwd_headers: dict[str, str] = {}
@@ -1095,10 +1329,10 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
 
         conn = None
         try:
-            conn = self.server.upstream.open_connection()
+            conn = upstream.open_connection()
             conn.request(
                 method,
-                self.server.upstream._full_path(self.path),
+                upstream._full_path(self.path),
                 body=body if body else None,
                 headers=fwd_headers,
             )
@@ -1161,18 +1395,31 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-    def _maybe_window_chat_request(self, body: bytes) -> tuple[bytes, dict[str, str]]:
-        try:
-            payload = json.loads(body.decode("utf-8"))
-        except Exception:
-            return body, {}
-        if not isinstance(payload, dict):
-            return body, {}
+    def _maybe_window_chat_request(
+        self,
+        body: bytes,
+        upstream: UpstreamClient | None = None,
+        *,
+        parsed_body: dict[str, Any] | None = None,
+        auth_header: str | None = None,
+        session_id: str | None = None,
+    ) -> tuple[bytes, dict[str, str]]:
+        if parsed_body is not None:
+            payload = parsed_body
+        else:
+            try:
+                decoded = json.loads(body.decode("utf-8"))
+            except Exception:
+                return body, {}
+            if not isinstance(decoded, dict):
+                return body, {}
+            payload = decoded
         messages = payload.get("messages")
         if not isinstance(messages, list) or not messages:
             return body, {}
 
         model = str(payload.get("model") or "")
+        target_upstream = upstream if upstream is not None else self.server.resolve_upstream(model)
         tools = payload.get("tools")
         req_max_tokens = payload.get("max_completion_tokens")
         if req_max_tokens is None:
@@ -1182,10 +1429,12 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             req_max_tokens_int = None
 
-        context_limit = self.server.upstream.get_context_limit(model)
+        context_limit = target_upstream.get_context_limit(model, auth_header=auth_header)
 
         def _tok(msgs: list[dict[str, Any]]) -> int | None:
-            return self.server.upstream.tokenize_messages(model, msgs, tools=tools)
+            return target_upstream.tokenize_messages(
+                model, msgs, tools=tools, auth_header=auth_header
+            )
 
         result = self.server.window_manager.apply(
             model=model,
@@ -1194,6 +1443,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             tools=tools,
             requested_max_tokens=req_max_tokens_int,
             tokenize_fn=_tok,
+            session_id=session_id,
         )
 
         headers = {
@@ -1293,7 +1543,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--upstream",
         default=os.environ.get("SAPWOOD_PROXY_UPSTREAM", "http://vllm-inkling2:8000"),
-        help="Upstream vLLM OpenAI base URL",
+        help="Default upstream vLLM OpenAI base URL",
+    )
+    p.add_argument(
+        "--upstreams",
+        default=os.environ.get("SAPWOOD_PROXY_UPSTREAMS", ""),
+        help="Optional per-model upstreams (model=url,model2=url2 or JSON object)",
     )
     p.add_argument(
         "--max-context-tokens",
@@ -1355,6 +1610,23 @@ def main(argv: list[str] | None = None) -> int:
         default=_env_float("SAPWOOD_PROXY_UPSTREAM_TIMEOUT", 600.0),
     )
     p.add_argument(
+        "--max-request-body-bytes",
+        type=int,
+        default=_env_int("SAPWOOD_PROXY_MAX_REQUEST_BODY_BYTES", 64 * 1024 * 1024),
+        help="Maximum incoming HTTP request body size in bytes (0 disables; default 64 MiB)",
+    )
+    p.add_argument(
+        "--max-connections",
+        type=int,
+        default=_env_int("SAPWOOD_PROXY_MAX_CONNECTIONS", 256),
+        help="Maximum concurrent client requests handled by proxy (default 256)",
+    )
+    p.add_argument(
+        "--upstream-api-key",
+        default=os.environ.get("SAPWOOD_PROXY_UPSTREAM_API_KEY") or None,
+        help="Optional Bearer API key for upstream vLLM /v1/models and /tokenize calls",
+    )
+    p.add_argument(
         "--log-level",
         default=os.environ.get("SAPWOOD_PROXY_LOG_LEVEL", "INFO"),
     )
@@ -1377,6 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         upstream_url=args.upstream,
+        model_upstreams=parse_model_upstreams(args.upstreams),
         max_context_tokens=args.max_context_tokens,
         reserve_output_tokens=args.reserve_output_tokens,
         target_fill_ratio=args.target_fill_ratio,
@@ -1387,6 +1660,9 @@ def main(argv: list[str] | None = None) -> int:
         max_tool_output_tokens=args.max_tool_output_tokens,
         max_tool_output_ratio=args.max_tool_output_ratio,
         upstream_timeout=args.upstream_timeout,
+        max_request_body_bytes=args.max_request_body_bytes,
+        max_connections=args.max_connections,
+        upstream_api_key=args.upstream_api_key,
     )
     server = SapwoodProxyServer(cfg)
 
@@ -1398,8 +1674,8 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     log.info(
-        "sapwood-proxy listening on %s:%d -> upstream %s (target_fill=%.2f, rag_top_k=%d)",
-        cfg.host, cfg.port, cfg.upstream_url, cfg.target_fill_ratio, cfg.rag_top_k,
+        "sapwood-proxy listening on %s:%d -> default=%s routes=%s (target_fill=%.2f, rag_top_k=%d)",
+        cfg.host, cfg.port, cfg.upstream_url, cfg.model_upstreams, cfg.target_fill_ratio, cfg.rag_top_k,
     )
     try:
         server.serve_forever()

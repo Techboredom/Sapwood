@@ -101,21 +101,21 @@ auto KV cache sizing):
 
 - **Disk store** (`storage.py`) — content-addressed blocks + a per-session
   index with atomic temp+rename writes, ID validation (path-traversal safe),
-  thread-safe locking, CRC32 integrity verification, LRU/TTL eviction
-  (`BlockStore.evict`), and orphan garbage collection (`gc_orphans`). One
-  server owns it.
+  striped per-block locking, CRC32 integrity verification, an in-memory O(1)
+  LRU/TTL eviction index (`BlockStore.evict`), and orphan garbage collection
+  (`gc_orphans`). One server owns it.
 - **Network protocol** (`protocol.py`) — length-prefixed frames over TCP or
   TLS 1.2+ (including mTLS): JSON header for control + raw binary payload for
   blocks (no base64 overhead). Supports shared-secret `auth` handshake,
-  single-block and batch verbs (`exists_blocks`, `load_blocks` with
-  single-frame multi-block packing and automatic chunking near the frame size
-  limit), plus `gc_orphans` and `evict` RPCs. `KVCacheClient` serializes
+  single-block and batch verbs (`exists_blocks`, `load_blocks`, `store_blocks`
+  with single-frame multi-block packing and automatic chunking near the frame
+  size limit), plus `gc_orphans` and `evict` RPCs. `KVCacheClient` serializes
   socket access safely across threads.
 - **Server** (`server.py`) — `sapwood-kv-server`; bounded thread-per-client
-  server (`--max-connections`), optional TLS/mTLS and constant-time token auth,
-  optional LRU disk quota (`--max-cache-bytes`) and TTL (`--block-ttl-seconds`),
-  graceful corruption fallback to recompute, `--healthcheck`, and clean
-  `SIGTERM` shutdown.
+  server (`--max-connections`) using `selectors.DefaultSelector`, optional
+  TLS/mTLS and constant-time token auth, optional LRU disk quota
+  (`--max-cache-bytes`) and TTL (`--block-ttl-seconds`), graceful corruption
+  fallback to recompute, `--healthcheck`, and clean `SIGTERM` shutdown.
 - **Resume manager** (`connector.py`) — protocol-backed store/load/resume
   using batch `load_blocks` / `exists_blocks`, retrieval-window assembly,
   CacheBlend selective recompute, and `gc_orphans` / `evict` helpers.
@@ -125,16 +125,18 @@ auto KV cache sizing):
   semantic `scorer=` hook).
 - **OpenAI sliding-window proxy** (`proxy.py`) — `sapwood-proxy`; 100% stdlib
   HTTP/1.1 + SSE proxy that auto-discovers `max_model_len` from upstream
-  `/v1/models`, uses `/tokenize` for exact counts, compacts long conversations
-  with prefix-cache-preserving hysteresis (`target_fill_ratio=0.75`),
-  middle-truncates oversized tool outputs / single-unit overflows
-  deterministically, and injects BM25-retrieved dropped turns into the final
-  user message.
+  `/v1/models`, supports multi-model upstream routing (`--upstreams`), uses
+  `/tokenize` for exact counts, compacts long conversations with
+  prefix-cache-preserving hysteresis (`target_fill_ratio=0.75`) and cut-point
+  validation, middle-truncates oversized tool outputs / single-unit overflows
+  deterministically, injects BM25-retrieved dropped turns into the final user
+  message, and enforces body-size and concurrency limits.
 - **vLLM connector** (`vllm_adapter.py`) — a `KVConnectorBase_V1` +
   `SupportsHMA` subclass wired against the vLLM V1 API (scheduler + worker
   sides, TP-sharded `:tp<r>of<N>` block IDs, sessionless cumulative SHA-256
-  prefix hashing, heterogeneous multi-group HMA support, batch
-  `exists_blocks` / `load_blocks`, TLS/auth config, and safe tensor page
+  prefix hashing with prefix-windowed short-circuiting, heterogeneous
+  multi-group HMA support, batch `exists_blocks` / `load_blocks` /
+  `store_blocks`, TLS/auth config, and safe tensor page
   serialization/rehydration). Verified booting with HMA KV cache expansion on
   4× NVIDIA A16 (`Inkling-2-Mini`, `max_model_len=292736`); end-to-end KV
   reload accuracy across model families is still being exercised live.
@@ -565,7 +567,7 @@ model; this layer stays model-free and fully testable.
 python3 -m pytest -q
 ```
 
-172 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
+191 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
 protocol & batch verbs over real sockets, TLS/mTLS & token auth, CLI
 healthcheck/SIGTERM, server end-to-end, retrieval & BM25, CacheBlend planning,
 Valkey backend/RESP2, regression suite, and non-tensor adapter tests). An
@@ -600,13 +602,17 @@ additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
 | `relevance_weight` / `recency_weight` | `config.ClientConfig` | lexical relevance vs. recency weights (defaults `1.0` / `0.25`) |
 | `recompute_fraction` | `config.ClientConfig` | CacheBlend selective-recompute budget (default `0.15`) |
 | `auth_token` / `tls*` | `config.ClientConfig` / `KVCacheClient` | client bearer token and TLS/mTLS transport settings |
-| `--upstream` / `SAPWOOD_PROXY_UPSTREAM` | `sapwood-proxy` | upstream vLLM base URL (default `http://vllm-inkling2:8000`) |
+| `--upstream` / `SAPWOOD_PROXY_UPSTREAM` | `sapwood-proxy` | default upstream vLLM base URL (default `http://vllm-inkling2:8000`) |
+| `--upstreams` / `SAPWOOD_PROXY_UPSTREAMS` | `sapwood-proxy` | optional per-model upstream routing (`model=url,model2=url2` or JSON object) |
 | `--max-context-tokens` / `SAPWOOD_PROXY_MAX_CONTEXT_TOKENS` | `sapwood-proxy` | override model context limit (`0` = auto-discover from `/v1/models`) |
 | `--reserve-output-tokens` / `SAPWOOD_PROXY_RESERVE_OUTPUT_TOKENS` | `sapwood-proxy` | output token headroom reserved below context limit (default `8192`) |
 | `--target-fill-ratio` / `SAPWOOD_PROXY_TARGET_FILL_RATIO` | `sapwood-proxy` | hysteresis low-water fill ratio after compaction (default `0.75`) |
 | `--rag-top-k` / `SAPWOOD_PROXY_RAG_TOP_K` | `sapwood-proxy` | max dropped turns retrieved via BM25 into final user turn (default `4`, `0` disables) |
 | `--max-tool-output-ratio` / `SAPWOOD_PROXY_MAX_TOOL_OUTPUT_RATIO` | `sapwood-proxy` | deterministic per-tool-message middle-truncation cap as fraction of input budget (default `0.35`) |
 | `--no-middle-truncation` / `SAPWOOD_PROXY_MIDDLE_TRUNCATION` | `sapwood-proxy` | disable middle-truncation of oversized individual messages (default enabled) |
+| `--max-request-body-bytes` / `SAPWOOD_PROXY_MAX_REQUEST_BODY_BYTES` | `sapwood-proxy` | max incoming HTTP request body size in bytes (`0` disables; default `67108864` / 64 MiB) |
+| `--max-connections` / `SAPWOOD_PROXY_MAX_CONNECTIONS` | `sapwood-proxy` | max concurrent proxy requests (default `256`; returns HTTP 503 when saturated) |
+| `--upstream-api-key` / `SAPWOOD_PROXY_UPSTREAM_API_KEY` | `sapwood-proxy` | optional Bearer API key for upstream `/v1/models` and `/tokenize` (client `Authorization` header takes precedence) |
 
 ## Project layout
 
@@ -652,6 +658,7 @@ sapwood/
     ├── test_proxy.py         # Sliding window, BM25 retrieval, middle-truncation, SSE & CLI tests
     ├── test_regressions.py   # Concurrency, validation, protocol & adapter regressions
     ├── test_features.py      # Batch verbs, CRC32, orphan GC, LRU/TTL eviction, BM25
+    ├── test_audit_fixes.py   # LRU index, batch store_blocks, HMA short-circuit & proxy hardening
     └── test_security.py      # TLS, mTLS, token auth, CLI healthcheck & SIGTERM
 ```
 

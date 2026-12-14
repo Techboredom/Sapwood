@@ -1,4 +1,4 @@
-"""vLLM plugin integration (KV connector) — real API, UNVERIFIED.
+"""vLLM plugin integration (KV connector) — V1 API with HMA & TP sharding.
 
 vLLM 0.34.0rc1+ / 0.35 nightly.
 
@@ -436,10 +436,6 @@ def _unbundle_pages(payload: bytes) -> dict[str, bytes]:
         return {}
 
 
-def _cdiv(a: int, b: int) -> int:
-    return (a + b - 1) // b if b else 0
-
-
 # ---------------------------------------------------------------------------
 # Worker side
 # ---------------------------------------------------------------------------
@@ -517,37 +513,65 @@ class SapwoodWorker:
         if self._pending is None or not self._pending.store_plan:
             self._store_buffers.clear()
             return
-        stored_count = 0
+        batch_items: list[dict[str, Any]] = []
         for entry in self._pending.store_plan:
             pages = self._store_buffers.pop(entry.logical_block_id, None)
             if not pages:
                 continue
             payload = _bundle_pages(pages)
             block_id, shard_kind = self._worker_block_id_and_kind(entry)
+            batch_items.append({
+                "block_id": block_id,
+                "model_id": self.model_id,
+                "start_pos": entry.start_pos,
+                "kind": shard_kind,
+                "token_hash": entry.token_hash,
+                "token_count": entry.token_count,
+                "session_id": getattr(entry, "session_id", None),
+                "payload": payload,
+                "tokens": getattr(entry, "tokens", None),
+            })
+
+        stored_count = 0
+        if batch_items and hasattr(self._client, "store_blocks"):
             try:
-                resp = self._client.store_block(
-                    block_id=block_id,
-                    model_id=self.model_id,
-                    start_pos=entry.start_pos,
-                    kind=shard_kind,
-                    token_hash=entry.token_hash,
-                    token_count=entry.token_count,
-                    session_id=getattr(entry, "session_id", None),
-                    payload=payload,
-                    tokens=getattr(entry, "tokens", None),
-                )
-                if resp.get("status") != "ok":
-                    log.warning(
-                        "sapwood server rejected store_block %s: %s",
-                        block_id, resp.get("message"),
-                    )
-                else:
-                    stored_count += 1
+                results = self._client.store_blocks(batch_items)
+                for item, resp in zip(batch_items, results):
+                    if resp.get("status") != "ok":
+                        log.warning(
+                            "sapwood server rejected store_block %s: %s",
+                            item["block_id"], resp.get("message"),
+                        )
+                    else:
+                        stored_count += 1
             except _IO_ERRORS as e:
-                # Never crash the engine for a cache-store failure; a later
-                # resume simply misses the block and recomputes.
-                log.warning("store_block %s failed: %s", block_id, e)
-                continue
+                log.warning("batch store_blocks (%d blocks) failed: %s", len(batch_items), e)
+        else:
+            for item in batch_items:
+                try:
+                    resp = self._client.store_block(
+                        block_id=item["block_id"],
+                        model_id=item["model_id"],
+                        start_pos=item["start_pos"],
+                        kind=item["kind"],
+                        token_hash=item["token_hash"],
+                        token_count=item["token_count"],
+                        session_id=item["session_id"],
+                        payload=item["payload"],
+                        tokens=item["tokens"],
+                    )
+                    if resp.get("status") != "ok":
+                        log.warning(
+                            "sapwood server rejected store_block %s: %s",
+                            item["block_id"], resp.get("message"),
+                        )
+                    else:
+                        stored_count += 1
+                except _IO_ERRORS as e:
+                    # Never crash the engine for a cache-store failure; a later
+                    # resume simply misses the block and recomputes.
+                    log.warning("store_block %s failed: %s", item["block_id"], e)
+                    continue
         if stored_count:
             log.info(
                 "SapwoodWorker(tp%d/%d): stored %d KV block(s) to sapwood-kv",
@@ -1215,41 +1239,73 @@ class SapwoodScheduler:
         if self._has_heterogeneous_groups():
             group_sizes = self._group_block_sizes()
             align = math.lcm(*group_sizes)
-            # Each group's candidate list: [(shard_ids, token_count), ...]
-            per_group_cands: list[list[tuple[list[str], int]]] = []
-            all_ids: list[str] = []
+            if computed % align != 0:
+                # Check per-group alignment; if any group is unaligned, bail out
+                if any(computed % bs != 0 for bs in group_sizes):
+                    return 0
+            # Precompute prefix hashes per group once.
+            group_hashes: list[dict[int, str]] = []
             for group_idx, bs in enumerate(group_sizes):
                 if computed % bs != 0:
                     return 0
-                ghashes = _compute_prefix_hashes(req_tokens, bs, group_idx=group_idx)
-                kind = self._group_kind(group_idx)
-                cands: list[tuple[list[str], int]] = []
-                ordinal = computed // bs
-                while (ordinal + 1) * bs <= max_end:
-                    th = ghashes.get(ordinal)
-                    if th is None:
-                        break
-                    shard_ids = self._all_shard_block_ids(ordinal * bs, th, kind)
-                    cands.append((shard_ids, bs))
-                    all_ids.extend(shard_ids)
-                    ordinal += 1
-                if not cands:
-                    return 0
-                per_group_cands.append(cands)
-            presence = self._batch_exists(all_ids)
-            if presence is None:
-                return 0
-            group_totals: list[int] = []
-            for cands in per_group_cands:
-                gtotal = 0
-                for shard_ids, count in cands:
-                    if not all(presence.get(bid, False) for bid in shard_ids):
-                        break
-                    gtotal += count
-                group_totals.append(gtotal)
-            matched = min(group_totals) if group_totals else 0
-            end_aligned = ((computed + matched) // align) * align
-            return max(0, end_aligned - computed)
+                group_hashes.append(_compute_prefix_hashes(req_tokens, bs, group_idx=group_idx))
+
+            # Query in prefix-order aligned windows so cold HMA prompts
+            # short-circuit on the first cache miss instead of checking all blocks.
+            blocks_per_align = sum(align // bs for bs in group_sizes) * max(1, self.tp_size)
+            window_aligns = max(1, 512 // max(1, blocks_per_align))
+            window_tokens = window_aligns * align
+
+            matched_end = computed
+            cursor = computed
+            while cursor + align <= max_end:
+                win_end = min(max_end, cursor + window_tokens)
+                # Snap win_end down to a multiple of align (relative to 0)
+                win_end = (win_end // align) * align
+                if win_end <= cursor:
+                    break
+
+                per_group_cands: list[list[tuple[list[str], int]]] = []
+                batch_ids: list[str] = []
+                for group_idx, bs in enumerate(group_sizes):
+                    ghashes = group_hashes[group_idx]
+                    kind = self._group_kind(group_idx)
+                    cands: list[tuple[list[str], int]] = []
+                    ordinal = cursor // bs
+                    end_ordinal = win_end // bs
+                    while ordinal < end_ordinal:
+                        th = ghashes.get(ordinal)
+                        if th is None:
+                            break
+                        shard_ids = self._all_shard_block_ids(ordinal * bs, th, kind)
+                        cands.append((shard_ids, bs))
+                        batch_ids.extend(shard_ids)
+                        ordinal += 1
+                    per_group_cands.append(cands)
+
+                if not batch_ids:
+                    break
+                presence = self._batch_exists(batch_ids)
+                if presence is None:
+                    break
+
+                group_totals: list[int] = []
+                for cands in per_group_cands:
+                    gtotal = 0
+                    for shard_ids, count in cands:
+                        if not all(presence.get(bid, False) for bid in shard_ids):
+                            break
+                        gtotal += count
+                    group_totals.append(gtotal)
+
+                win_matched = min(group_totals) if group_totals else 0
+                end_aligned = ((cursor + win_matched) // align) * align
+                matched_end = max(matched_end, end_aligned)
+                if end_aligned < win_end:
+                    break
+                cursor = win_end
+
+            return max(0, matched_end - computed)
 
         bs = self._block_size()
         if bs <= 0 or computed % bs != 0:

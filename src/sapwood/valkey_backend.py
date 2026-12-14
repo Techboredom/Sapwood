@@ -40,6 +40,7 @@ from .storage import (
     BlockNotFoundError,
     SessionNotFoundError,
     StorageError,
+    _logical_total_tokens,
     model_slug,
     payload_crc32,
     utc_now,
@@ -244,6 +245,16 @@ class ValkeyBlockStore:
         meta, _ = self.load(block_id, model_id)
         return int(meta["size_bytes"])
 
+    def delete_keys(self, keys: list[str], *, batch_size: int = 512) -> int:
+        """Delete raw Valkey keys in batches (used by ``gc_orphans``)."""
+        if not keys:
+            return 0
+        removed = 0
+        for i in range(0, len(keys), batch_size):
+            batch = keys[i:i + batch_size]
+            removed += int(self._client.delete(*batch))
+        return removed
+
     def list_blocks(self, model_id: str | None = None) -> list[dict]:
         """List stored block keys (for GC/inspection)."""
         prefix = f"{KEY_PREFIX}blk:"
@@ -261,6 +272,7 @@ class ValkeyBlockStore:
                 "block_id": bid,
                 "model_slug": slug,
                 "model_id": model_id,
+                "key": key,
                 "size_bytes": 0,
             })
         return entries
@@ -343,11 +355,13 @@ class ValkeySessionIndex:
                 "kind": str(block_descriptor.get("kind", "prefix")),
                 "created_at": utc_now(),
             }
+            if block_descriptor.get("token_hash") is not None:
+                descriptor["token_hash"] = str(block_descriptor["token_hash"])
             toks = block_descriptor.get("tokens")
             if toks is not None:
                 descriptor["tokens"] = [int(t) for t in toks]
             session["blocks"].append(descriptor)
-            session["total_tokens"] = sum(b["token_count"] for b in session["blocks"])
+            session["total_tokens"] = _logical_total_tokens(session["blocks"])
             self._write(session)
             return session
 

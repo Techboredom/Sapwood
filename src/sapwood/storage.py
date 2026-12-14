@@ -22,6 +22,7 @@ backend).
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -38,6 +39,20 @@ log = logging.getLogger("sapwood.storage")
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _BLOCK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_TP_SUFFIX_RE = re.compile(r":tp\d+of\d+$")
+_NUM_STRIPE_LOCKS = 64
+
+
+def _logical_total_tokens(blocks: list[dict]) -> int:
+    """Sum token_count once per logical block (deduplicating TP rank shards)."""
+    seen: dict[tuple[int, str], int] = {}
+    for b in blocks:
+        base_kind = _TP_SUFFIX_RE.sub("", str(b.get("kind", "")))
+        key = (int(b.get("start_pos", 0)), base_kind)
+        tc = int(b.get("token_count", 0))
+        if key not in seen or tc > seen[key]:
+            seen[key] = tc
+    return sum(seen.values())
 
 
 class StorageError(Exception):
@@ -163,12 +178,68 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 class BlockStore:
-    """Stores and loads raw block bytes + their metadata sidecar."""
+    """Stores and loads raw block bytes + their metadata sidecar.
+
+    Maintains an in-memory LRU index (``OrderedDict``) so quota/TTL eviction
+    and ``total_bytes`` checks are O(1) on the hot path instead of walking the
+    filesystem on every write. File I/O and CRC32 checks use striped per-block
+    locks so concurrent TP workers do not serialize on a single global lock.
+    """
 
     def __init__(self, root: str | os.PathLike):
         self.root = Path(root)
         (self.root / "blocks").mkdir(parents=True, exist_ok=True)
+        # Protects the in-memory LRU index and _total_bytes (held briefly, never across I/O)
         self._lock = threading.RLock()
+        # Striped locks for per-block disk I/O
+        self._stripes = [threading.RLock() for _ in range(_NUM_STRIPE_LOCKS)]
+        # (model_slug, block_id) -> {"block_id", "model_slug", "size_bytes", "mtime", "bin_path", "meta_path"}
+        # Ordered oldest-access first (LRU at front, MRU at back).
+        self._index: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self._total_bytes: int = 0
+        self._build_index()
+
+    def _key_lock(self, block_id: str) -> threading.RLock:
+        return self._stripes[hash(block_id) % _NUM_STRIPE_LOCKS]
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    def _build_index(self) -> None:
+        """Populate the in-memory LRU index once from existing disk files."""
+        blocks_root = self.root / "blocks"
+        scanned: list[tuple[float, tuple[str, str], dict]] = []
+        for slug_dir in blocks_root.iterdir():
+            if not slug_dir.is_dir():
+                continue
+            for shard_dir in slug_dir.iterdir():
+                if not shard_dir.is_dir():
+                    continue
+                for bin_path in shard_dir.glob("*.bin"):
+                    bid = bin_path.name[:-4]
+                    try:
+                        st = bin_path.stat()
+                    except OSError:
+                        continue
+                    entry = {
+                        "block_id": bid,
+                        "model_slug": slug_dir.name,
+                        "size_bytes": int(st.st_size),
+                        "mtime": float(st.st_mtime),
+                        "bin_path": bin_path,
+                        "meta_path": shard_dir / f"{bid}.meta.json",
+                    }
+                    scanned.append((entry["mtime"], (slug_dir.name, bid), entry))
+        scanned.sort(key=lambda item: item[0])
+        with self._lock:
+            self._index.clear()
+            total = 0
+            for _, key, entry in scanned:
+                self._index[key] = entry
+                total += entry["size_bytes"]
+            self._total_bytes = total
 
     def _block_paths(self, model_id: str, block_id: str) -> tuple[Path, Path]:
         safe_id = validate_block_id(block_id)
@@ -201,6 +272,7 @@ class BlockStore:
               token_hash: str, token_count: int, payload: bytes,
               tokens: list[int] | None = None) -> dict:
         safe_id = validate_block_id(block_id)
+        slug = model_slug(model_id)
         meta: dict = {
             "block_id": safe_id,
             "model_id": model_id,
@@ -214,33 +286,65 @@ class BlockStore:
         }
         if tokens is not None:
             meta["tokens"] = [int(t) for t in tokens]
+        meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
         bin_path, meta_path = self._block_paths(model_id, safe_id)
-        with self._lock:
+
+        with self._key_lock(safe_id):
             meta_path.parent.mkdir(parents=True, exist_ok=True)
             _atomic_write(bin_path, payload)
-            _atomic_write(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
+            _atomic_write(meta_path, meta_bytes)
+            now_ts = time.time()
+            entry = {
+                "block_id": safe_id,
+                "model_slug": slug,
+                "size_bytes": len(payload),
+                "mtime": now_ts,
+                "bin_path": bin_path,
+                "meta_path": meta_path,
+            }
+            key = (slug, safe_id)
+            with self._lock:
+                prev = self._index.get(key)
+                if prev is not None:
+                    self._total_bytes -= prev["size_bytes"]
+                self._index[key] = entry
+                self._index.move_to_end(key)
+                self._total_bytes += entry["size_bytes"]
         return meta
 
     def load(self, block_id: str, model_id: str | None = None) -> tuple[dict, bytes]:
-        with self._lock:
-            bin_path, meta_path = self._find_block_paths(block_id, model_id)
+        safe_id = validate_block_id(block_id)
+        with self._key_lock(safe_id):
+            bin_path, meta_path = self._find_block_paths(safe_id, model_id)
             try:
                 meta = json.loads(meta_path.read_text("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as e:
                 raise BlockCorruptedError(f"block {block_id}: corrupt metadata: {e}") from e
             payload = bin_path.read_bytes()
             verify_payload_integrity(meta, payload, block_id)
+            now_ts = time.time()
             # Touch mtime for LRU tracking (best-effort)
             try:
-                os.utime(bin_path, None)
+                os.utime(bin_path, (now_ts, now_ts))
             except OSError:
                 pass
+            slug = bin_path.parent.parent.name
+            key = (slug, safe_id)
+            with self._lock:
+                entry = self._index.get(key)
+                if entry is not None:
+                    entry["mtime"] = now_ts
+                    self._index.move_to_end(key)
             return meta, payload
 
     def exists(self, block_id: str, model_id: str | None = None) -> bool:
-        with self._lock:
+        try:
+            safe_id = validate_block_id(block_id)
+        except BlockNotFoundError:
+            return False
+        with self._key_lock(safe_id):
             try:
-                self._find_block_paths(block_id, model_id)
+                self._find_block_paths(safe_id, model_id)
                 return True
             except BlockNotFoundError:
                 return False
@@ -250,16 +354,22 @@ class BlockStore:
             safe_id = validate_block_id(block_id)
         except BlockNotFoundError:
             return False
-        with self._lock:
+        with self._key_lock(safe_id):
             if model_id is not None:
+                slug = model_slug(model_id)
                 bin_path, meta_path = self._block_paths(model_id, safe_id)
                 removed = False
                 for p in (bin_path, meta_path):
                     if p.is_file():
                         p.unlink(missing_ok=True)
                         removed = True
+                with self._lock:
+                    prev = self._index.pop((slug, safe_id), None)
+                    if prev is not None:
+                        self._total_bytes -= prev["size_bytes"]
                 return removed
             removed = False
+            removed_slugs: list[str] = []
             shard = safe_id[:2]
             for slug_dir in (self.root / "blocks").iterdir():
                 if not slug_dir.is_dir():
@@ -267,48 +377,36 @@ class BlockStore:
                 shard_dir = slug_dir / shard
                 if not shard_dir.is_dir():
                     continue
+                slug_removed = False
                 for suffix in (".bin", ".meta.json"):
                     p = shard_dir / f"{safe_id}{suffix}"
                     if p.is_file():
                         p.unlink(missing_ok=True)
                         removed = True
+                        slug_removed = True
+                if slug_removed:
+                    removed_slugs.append(slug_dir.name)
+            if removed_slugs:
+                with self._lock:
+                    for slug in removed_slugs:
+                        prev = self._index.pop((slug, safe_id), None)
+                        if prev is not None:
+                            self._total_bytes -= prev["size_bytes"]
             return removed
 
     def size_bytes(self, block_id: str, model_id: str | None = None) -> int:
-        with self._lock:
-            bin_path, _ = self._find_block_paths(block_id, model_id)
+        safe_id = validate_block_id(block_id)
+        with self._key_lock(safe_id):
+            bin_path, _ = self._find_block_paths(safe_id, model_id)
             return int(bin_path.stat().st_size)
 
     def list_blocks(self, model_id: str | None = None) -> list[dict]:
-        """List stored blocks with size and last-access mtime (no payload reads)."""
-        entries: list[dict] = []
-        blocks_root = self.root / "blocks"
+        """List stored blocks from the in-memory index (no filesystem walk)."""
+        target_slug = model_slug(model_id) if model_id is not None else None
         with self._lock:
-            if model_id is not None:
-                slug_dirs = [blocks_root / model_slug(model_id)]
-            else:
-                slug_dirs = [d for d in blocks_root.iterdir() if d.is_dir()]
-            for slug_dir in slug_dirs:
-                if not slug_dir.is_dir():
-                    continue
-                for shard_dir in slug_dir.iterdir():
-                    if not shard_dir.is_dir():
-                        continue
-                    for bin_path in shard_dir.glob("*.bin"):
-                        bid = bin_path.name[:-4]
-                        try:
-                            st = bin_path.stat()
-                        except OSError:
-                            continue
-                        entries.append({
-                            "block_id": bid,
-                            "model_slug": slug_dir.name,
-                            "size_bytes": int(st.st_size),
-                            "mtime": float(st.st_mtime),
-                            "bin_path": bin_path,
-                            "meta_path": shard_dir / f"{bid}.meta.json",
-                        })
-        return entries
+            if target_slug is None:
+                return [dict(e) for e in self._index.values()]
+            return [dict(e) for e in self._index.values() if e["model_slug"] == target_slug]
 
     def evict(
         self,
@@ -320,51 +418,61 @@ class BlockStore:
     ) -> dict:
         """Evict expired (TTL) and/or least-recently-used blocks to meet ``max_bytes``.
 
-        Protected block IDs (if provided) are never evicted.
+        Operates on the in-memory LRU index in O(evicted) time without walking
+        the filesystem. Protected block IDs (if provided) are never evicted.
         Returns ``{deleted_blocks, freed_bytes, remaining_bytes}``.
         """
         protected = set(protected_ids or ())
         now_ts = time.time() if now is None else float(now)
-        deleted = 0
-        freed = 0
+        to_unlink: list[dict] = []
 
         with self._lock:
-            entries = self.list_blocks()
-            kept: list[dict] = []
-
-            # Phase 1: TTL expiration
-            for e in entries:
-                if (
-                    max_age_seconds is not None
-                    and e["block_id"] not in protected
-                    and (now_ts - e["mtime"]) > max_age_seconds
-                ):
-                    e["bin_path"].unlink(missing_ok=True)
-                    e["meta_path"].unlink(missing_ok=True)
-                    deleted += 1
-                    freed += e["size_bytes"]
-                else:
-                    kept.append(e)
-
-            # Phase 2: LRU disk-quota eviction (oldest mtime first)
-            total_bytes = sum(e["size_bytes"] for e in kept)
-            if max_bytes is not None and total_bytes > max_bytes:
-                kept.sort(key=lambda e: e["mtime"])
-                for e in kept:
-                    if total_bytes <= max_bytes:
+            # Phase 1: TTL expiration (index is ordered oldest-access first)
+            if max_age_seconds is not None:
+                expired_keys: list[tuple[str, str]] = []
+                for key, e in self._index.items():
+                    if (now_ts - e["mtime"]) <= max_age_seconds:
                         break
                     if e["block_id"] in protected:
                         continue
-                    e["bin_path"].unlink(missing_ok=True)
-                    e["meta_path"].unlink(missing_ok=True)
-                    deleted += 1
-                    freed += e["size_bytes"]
-                    total_bytes -= e["size_bytes"]
+                    expired_keys.append(key)
+                for key in expired_keys:
+                    e = self._index.pop(key)
+                    self._total_bytes -= e["size_bytes"]
+                    to_unlink.append(e)
+
+            # Phase 2: LRU disk-quota eviction (oldest-access first)
+            if max_bytes is not None and self._total_bytes > max_bytes:
+                lru_keys: list[tuple[str, str]] = []
+                projected = self._total_bytes
+                for key, e in self._index.items():
+                    if projected <= max_bytes:
+                        break
+                    if e["block_id"] in protected:
+                        continue
+                    lru_keys.append(key)
+                    projected -= e["size_bytes"]
+                for key in lru_keys:
+                    e = self._index.pop(key)
+                    self._total_bytes -= e["size_bytes"]
+                    to_unlink.append(e)
+
+            remaining_bytes = self._total_bytes
+
+        # Unlink files outside self._lock so concurrent reads/writes proceed
+        deleted = 0
+        freed = 0
+        for e in to_unlink:
+            with self._key_lock(e["block_id"]):
+                e["bin_path"].unlink(missing_ok=True)
+                e["meta_path"].unlink(missing_ok=True)
+            deleted += 1
+            freed += e["size_bytes"]
 
         return {
             "deleted_blocks": deleted,
             "freed_bytes": freed,
-            "remaining_bytes": total_bytes,
+            "remaining_bytes": remaining_bytes,
         }
 
 
@@ -450,13 +558,15 @@ class SessionIndex:
                 "kind": str(block_descriptor.get("kind", "prefix")),
                 "created_at": utc_now(),
             }
+            if block_descriptor.get("token_hash") is not None:
+                descriptor["token_hash"] = str(block_descriptor["token_hash"])
             # carry the token IDs so the retrieval layer can score relevance
             # without loading every block from disk
             toks = block_descriptor.get("tokens")
             if toks is not None:
                 descriptor["tokens"] = [int(t) for t in toks]
             s["blocks"].append(descriptor)
-            s["total_tokens"] = sum(b["token_count"] for b in s["blocks"])
+            s["total_tokens"] = _logical_total_tokens(s["blocks"])
             self._write(s)
             return s
 
@@ -495,6 +605,8 @@ def gc_orphans(store, sessions) -> dict:
     """Delete blocks not referenced by any existing session.
 
     Works with both ``BlockStore``/``SessionIndex`` and the Valkey equivalents.
+    Uses batch key deletion when supported by the store (e.g. ``ValkeyBlockStore``)
+    to avoid per-orphan keyspace scans.
     Returns ``{deleted_blocks, freed_bytes, retained_blocks}``.
     """
     referenced: set[str] = set()
@@ -507,15 +619,25 @@ def gc_orphans(store, sessions) -> dict:
     deleted = 0
     freed = 0
     retained = 0
+    orphan_entries: list[dict] = []
     for entry in store.list_blocks():
         bid = entry["block_id"]
         if bid in referenced:
             retained += 1
             continue
-        size = int(entry.get("size_bytes", 0))
-        if store.delete(bid, entry.get("model_id")):
-            deleted += 1
-            freed += size
+        orphan_entries.append(entry)
+
+    if orphan_entries and hasattr(store, "delete_keys") and all("key" in e for e in orphan_entries):
+        keys = [e["key"] for e in orphan_entries]
+        deleted = int(store.delete_keys(keys))
+        freed = sum(int(e.get("size_bytes", 0)) for e in orphan_entries)
+    else:
+        for entry in orphan_entries:
+            bid = entry["block_id"]
+            size = int(entry.get("size_bytes", 0))
+            if store.delete(bid, entry.get("model_id")):
+                deleted += 1
+                freed += size
     return {
         "deleted_blocks": deleted,
         "freed_bytes": freed,

@@ -455,6 +455,77 @@ class KVCacheClient:
         resp, _ = self._request(h, payload)
         return resp
 
+    def store_blocks(self, blocks: list[dict]) -> list[dict]:
+        """Batch-store multiple blocks in framed multi-block requests.
+
+        Each item in *blocks* is a dict with keys: ``block_id``, ``model_id``,
+        ``start_pos``, ``kind``, ``token_hash``, ``token_count``, ``payload``
+        (bytes), plus optional ``session_id`` and ``tokens``.
+
+        Automatically chunks requests to stay within ``MAX_HEADER_BYTES`` and
+        ``MAX_PAYLOAD_BYTES``. Returns a list of per-block result dicts in the
+        same order as *blocks*.
+        """
+        if not blocks:
+            return []
+
+        results: list[dict] = []
+        base_overhead = len(b'{"type":"store_blocks","blocks":[]}') + 16
+        cur_entries: list[dict] = []
+        cur_payloads: list[bytes] = []
+        cur_header_bytes = base_overhead
+        cur_payload_bytes = 0
+
+        def _flush() -> None:
+            nonlocal cur_entries, cur_payloads, cur_header_bytes, cur_payload_bytes
+            if not cur_entries:
+                return
+            resp, _ = self._request(
+                {"type": "store_blocks", "blocks": cur_entries},
+                b"".join(cur_payloads),
+            )
+            results.extend(resp.get("results") or [])
+            cur_entries = []
+            cur_payloads = []
+            cur_header_bytes = base_overhead
+            cur_payload_bytes = 0
+
+        for item in blocks:
+            payload = item["payload"]
+            if len(payload) > MAX_PAYLOAD_BYTES:
+                raise ValueError(f"payload too large: {len(payload)}")
+            entry: dict = {
+                "block_id": item["block_id"],
+                "model_id": item["model_id"],
+                "start_pos": int(item["start_pos"]),
+                "kind": str(item.get("kind", "prefix")),
+                "token_hash": str(item.get("token_hash", "")),
+                "token_count": int(item.get("token_count", 0)),
+                "offset": cur_payload_bytes,
+                "length": len(payload),
+            }
+            if item.get("tokens") is not None:
+                entry["tokens"] = [int(t) for t in item["tokens"]]
+            if item.get("session_id"):
+                entry["session_id"] = item["session_id"]
+
+            entry_bytes = len(json.dumps(entry, separators=(",", ":")).encode("utf-8")) + 1
+            if cur_entries and (
+                cur_header_bytes + entry_bytes > MAX_HEADER_BYTES
+                or cur_payload_bytes + len(payload) > MAX_PAYLOAD_BYTES
+            ):
+                _flush()
+                entry["offset"] = 0
+                entry_bytes = len(json.dumps(entry, separators=(",", ":")).encode("utf-8")) + 1
+
+            cur_entries.append(entry)
+            cur_payloads.append(payload)
+            cur_header_bytes += entry_bytes
+            cur_payload_bytes += len(payload)
+
+        _flush()
+        return results
+
     def load_block(self, block_id: str, model_id: str | None = None) -> tuple[dict, bytes]:
         h: dict = {"type": "load_block", "block_id": block_id}
         if model_id:

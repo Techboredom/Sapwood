@@ -73,6 +73,8 @@ spec:
               value: "86400"
             - name: SAPWOOD_AUTH_TOKEN_FILE
               value: "/etc/sapwood/token"
+            # For clusters without CNI-level encryption, mount TLS certs and set
+            # SAPWOOD_TLS_CERTFILE / SAPWOOD_TLS_KEYFILE (and optional SAPWOOD_TLS_CAFILE).
             - name: SAPWOOD_LOG_LEVEL
               value: "INFO"
           securityContext:

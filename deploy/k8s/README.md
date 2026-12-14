@@ -1,19 +1,20 @@
 # Kubernetes Deployment (Sapwood Proxy + vLLM Inkling 2 Mini + Sapwood KV Server)
 
-Deploys three separate workloads in the `sapwood` namespace using the `rbd-nvme-retain` StorageClass:
+Deploys `sapwood-kv` and `sapwood-proxy` in the `sapwood` namespace and `vllm-inkling2` in the `vllm` namespace using the `rbd-nvme-retain` StorageClass:
 
 ```text
-Client -> sapwood-proxy (MetalLB:8000) -> vllm-inkling2 (ClusterIP:8000) -> sapwood-kv (ClusterIP:7676)
+Client -> sapwood-proxy (sapwood, MetalLB:8000) -> vllm-inkling2 (vllm, ClusterIP:8000 + MetalLB:8000) -> sapwood-kv (sapwood, ClusterIP:7676)
+                                                -> qwen4-35b-a3b (vllm, ClusterIP:8000 + MetalLB:8000)
 ```
 
-1. **`sapwood-proxy`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`, `command: ["sapwood-proxy"]`)
-   - OpenAI-compatible hysteresis sliding-window + BM25 retrieval + middle-truncation proxy sitting in front of `vllm-inkling2`.
-   - Auto-discovers `max_model_len` from upstream `/v1/models`, passes short conversations through unchanged, deterministically middle-truncates oversized individual `role="tool"` outputs (and emergency single-unit overflows), compacts long conversations in prefix-cache-friendly chunks (`target_fill_ratio=0.75`), and retrieves relevant dropped turns via BM25 into the final user message.
+1. **`sapwood-proxy`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`, `command: ["sapwood-proxy"]`, namespace `sapwood`)
+   - Multi-upstream OpenAI-compatible hysteresis sliding-window + BM25 retrieval + middle-truncation proxy routing `inkling-2-mini` and `qwen4-35b-a3b` to their respective `vllm` namespace services.
+   - Auto-discovers `max_model_len` per model from upstream `/v1/models`, passes short conversations through unchanged, deterministically middle-truncates oversized individual `role="tool"` outputs (and emergency single-unit overflows), compacts long conversations in prefix-cache-friendly chunks (`target_fill_ratio=0.75`), and retrieves relevant dropped turns via BM25 into the final user message.
    - Exposed externally via a MetalLB `LoadBalancer` Service (`sapwood-proxy:8000`).
-2. **`vllm-inkling2`** (`ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2:latest`)
-   - Requests 4× NVIDIA GPUs (`nvidia.com/gpu: "4"`, e.g. NVIDIA A16), mounts 16 GiB `/dev/shm` for TP=4 NCCL, persists HuggingFace weights on `vllm-hf-cache-pvc` (100 GiB, `rbd-nvme-retain`), and connects to `sapwood-kv:7676` using the shared auth token file.
-   - Exposed internally via ClusterIP `vllm-inkling2:8000` behind `sapwood-proxy`.
-3. **`sapwood-kv`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`)
+2. **`vllm-inkling2`** (`ctr.int.techboredom.com:8443/vllm/sapwood-vllm-inkling2:latest`, namespace `vllm`)
+   - Requests 4× NVIDIA GPUs (`nvidia.com/gpu: "4"`, e.g. NVIDIA A16), mounts 16 GiB `/dev/shm` for TP=4 NCCL, persists HuggingFace weights on `vllm-hf-cache-pvc` (100 GiB, `rbd-nvme-retain`), and connects to `sapwood-kv.sapwood.svc.cluster.local:7676` using the shared auth token file.
+   - Exposed internally via ClusterIP `vllm-inkling2.vllm.svc.cluster.local:8000` (for `sapwood-proxy`) and externally via MetalLB `LoadBalancer` Service `vllm-inkling2-lan:8000`.
+3. **`sapwood-kv`** (`ctr.int.techboredom.com:8443/sapwood/sapwood-server:latest`, namespace `sapwood`)
    - Disk-backed KV cache server with a 100 GiB PVC (`sapwood-cache-pvc`, `rbd-nvme-retain`), 80 GiB LRU quota, 24h block TTL, shared-token auth, non-root UID/GID `10001`, and `sapwood-kv-server --healthcheck` probes.
    - Exposed internally via ClusterIP `sapwood-kv:7676`.
 
@@ -24,9 +25,10 @@ Secrets are intentionally kept out of git. Create them before applying the workl
 ```bash
 kubectl apply -f deploy/k8s/namespace.yaml
 
-# 1) Shared bearer token between vLLM and sapwood-kv
-kubectl -n sapwood create secret generic sapwood-auth \
-  --from-literal=token="$(openssl rand -hex 32)"
+# 1) Shared bearer token between vLLM (namespace vllm) and sapwood-kv (namespace sapwood)
+TOKEN="$(openssl rand -hex 32)"
+kubectl -n sapwood create secret generic sapwood-auth --from-literal=token="${TOKEN}"
+kubectl -n vllm create secret generic sapwood-auth --from-literal=token="${TOKEN}"
 
 # 2) Image pull secret for the `sapwood` registry project
 kubectl -n sapwood create secret docker-registry regcred-sapwood \
@@ -34,14 +36,14 @@ kubectl -n sapwood create secret docker-registry regcred-sapwood \
   --docker-username='<sapwood-robot-username>' \
   --docker-password='<sapwood-robot-password>'
 
-# 3) Image pull secret for the `vllm` registry project
-kubectl -n sapwood create secret docker-registry regcred-vllm \
+# 3) Image pull secret for the `vllm` registry project (in `vllm` namespace)
+kubectl -n vllm create secret docker-registry regcred-vllm \
   --docker-server=ctr.int.techboredom.com:8443 \
   --docker-username='<vllm-robot-username>' \
   --docker-password='<vllm-robot-password>'
 
 # 4) Optional: HuggingFace token (for faster pulls / gated models)
-kubectl -n sapwood create secret generic hf-credentials \
+kubectl -n vllm create secret generic hf-credentials \
   --from-literal=token='<hf_token>'
 ```
 
