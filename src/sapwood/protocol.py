@@ -338,6 +338,11 @@ class KVCacheClient:
         resp, _ = self._request({"type": "ping"})
         return resp.get("type") == "pong"
 
+    def stats(self) -> dict:
+        """Query server health, block/byte usage, sessions, and hit/miss counters."""
+        resp, _ = self._request({"type": "stats"})
+        return {k: v for k, v in resp.items() if k != "type"}
+
     def create_session(self, model_id: str, session_id: str | None = None,
                        title: str | None = None) -> dict:
         h: dict = {"type": "session_create", "model_id": model_id}

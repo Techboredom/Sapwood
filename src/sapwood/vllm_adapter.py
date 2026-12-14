@@ -72,7 +72,9 @@ import hashlib
 import logging
 import math
 import os
+import queue
 import struct
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -198,6 +200,7 @@ def _read_server_config(vllm_config) -> dict[str, Any]:
     raw_token = extra.get("auth_token") or os.environ.get("SAPWOOD_AUTH_TOKEN") or None
     raw_token_file = extra.get("auth_token_file") or os.environ.get("SAPWOOD_AUTH_TOKEN_FILE") or None
     auth_token = resolve_auth_token(raw_token, raw_token_file)
+    env_async = os.environ.get("SAPWOOD_ASYNC_STORE", "").strip().lower() in ("1", "true", "yes", "on")
     return {
         "host": str(extra.get("server_host", "127.0.0.1")),
         "port": int(extra.get("server_port", 7676)),
@@ -214,6 +217,8 @@ def _read_server_config(vllm_config) -> dict[str, Any]:
         "tls_keyfile": extra.get("tls_keyfile") or None,
         "tls_server_hostname": extra.get("tls_server_hostname") or None,
         "tls_insecure_skip_verify": bool(extra.get("tls_insecure_skip_verify", False)),
+        "async_store": bool(extra.get("async_store", env_async)),
+        "async_store_queue_size": max(1, int(extra.get("async_store_queue_size", 16))),
     }
 
 
@@ -466,6 +471,84 @@ class SapwoodWorker:
         self._store_buffers: dict[str, dict[str, bytes]] = {}
         # current-step metadata
         self._pending: SapwoodConnectorMetadata | None = None
+        # Optional bounded background store queue (avoids blocking vLLM step loop)
+        self.async_store: bool = bool(server_config.get("async_store", False))
+        self._store_queue: queue.Queue[list[dict[str, Any]] | None] | None = None
+        self._async_client: KVCacheClient | None = None
+        self._store_thread: threading.Thread | None = None
+        self._async_dropped_batches: int = 0
+        if self.async_store:
+            qsize = max(1, int(server_config.get("async_store_queue_size", 16)))
+            self._store_queue = queue.Queue(maxsize=qsize)
+            self._async_client = _make_client(server_config)
+            self._store_thread = threading.Thread(
+                target=self._async_store_loop,
+                name=f"sapwood-store-tp{self.tp_rank}",
+                daemon=True,
+            )
+            self._store_thread.start()
+
+    def _send_batch_items(self, client: Any, batch_items: list[dict[str, Any]]) -> int:
+        stored_count = 0
+        if batch_items and hasattr(client, "store_blocks"):
+            try:
+                results = client.store_blocks(batch_items)
+                for item, resp in zip(batch_items, results):
+                    if resp.get("status") != "ok":
+                        log.warning(
+                            "sapwood server rejected store_block %s: %s",
+                            item["block_id"], resp.get("message"),
+                        )
+                    else:
+                        stored_count += 1
+            except _IO_ERRORS as e:
+                log.warning("batch store_blocks (%d blocks) failed: %s", len(batch_items), e)
+        else:
+            for item in batch_items:
+                try:
+                    resp = client.store_block(
+                        block_id=item["block_id"],
+                        model_id=item["model_id"],
+                        start_pos=item["start_pos"],
+                        kind=item["kind"],
+                        token_hash=item["token_hash"],
+                        token_count=item["token_count"],
+                        session_id=item["session_id"],
+                        payload=item["payload"],
+                        tokens=item["tokens"],
+                    )
+                    if resp.get("status") != "ok":
+                        log.warning(
+                            "sapwood server rejected store_block %s: %s",
+                            item["block_id"], resp.get("message"),
+                        )
+                    else:
+                        stored_count += 1
+                except _IO_ERRORS as e:
+                    # Never crash the engine for a cache-store failure; a later
+                    # resume simply misses the block and recomputes.
+                    log.warning("store_block %s failed: %s", item["block_id"], e)
+                    continue
+        if stored_count:
+            log.info(
+                "SapwoodWorker(tp%d/%d): stored %d KV block(s) to sapwood-kv",
+                self.tp_rank, self.tp_size, stored_count,
+            )
+        return stored_count
+
+    def _async_store_loop(self) -> None:
+        assert self._store_queue is not None
+        assert self._async_client is not None
+        while True:
+            batch = self._store_queue.get()
+            try:
+                if batch is None:
+                    return
+                self._send_batch_items(self._async_client, batch)
+            except Exception:
+                log.warning("unexpected error in async store worker", exc_info=True)
+            finally:
+                self._store_queue.task_done()
 
     def _worker_block_id_and_kind(self, entry) -> tuple[str, str]:
         """Resolve this worker's TP-rank-specific ``(block_id, kind)``."""
@@ -532,51 +615,18 @@ class SapwoodWorker:
                 "tokens": getattr(entry, "tokens", None),
             })
 
-        stored_count = 0
-        if batch_items and hasattr(self._client, "store_blocks"):
-            try:
-                results = self._client.store_blocks(batch_items)
-                for item, resp in zip(batch_items, results):
-                    if resp.get("status") != "ok":
-                        log.warning(
-                            "sapwood server rejected store_block %s: %s",
-                            item["block_id"], resp.get("message"),
-                        )
-                    else:
-                        stored_count += 1
-            except _IO_ERRORS as e:
-                log.warning("batch store_blocks (%d blocks) failed: %s", len(batch_items), e)
-        else:
-            for item in batch_items:
+        if batch_items:
+            if self._store_queue is not None:
                 try:
-                    resp = self._client.store_block(
-                        block_id=item["block_id"],
-                        model_id=item["model_id"],
-                        start_pos=item["start_pos"],
-                        kind=item["kind"],
-                        token_hash=item["token_hash"],
-                        token_count=item["token_count"],
-                        session_id=item["session_id"],
-                        payload=item["payload"],
-                        tokens=item["tokens"],
+                    self._store_queue.put_nowait(batch_items)
+                except queue.Full:
+                    self._async_dropped_batches += 1
+                    log.warning(
+                        "SapwoodWorker(tp%d/%d): async store queue full; dropping %d block(s)",
+                        self.tp_rank, self.tp_size, len(batch_items),
                     )
-                    if resp.get("status") != "ok":
-                        log.warning(
-                            "sapwood server rejected store_block %s: %s",
-                            item["block_id"], resp.get("message"),
-                        )
-                    else:
-                        stored_count += 1
-                except _IO_ERRORS as e:
-                    # Never crash the engine for a cache-store failure; a later
-                    # resume simply misses the block and recomputes.
-                    log.warning("store_block %s failed: %s", item["block_id"], e)
-                    continue
-        if stored_count:
-            log.info(
-                "SapwoodWorker(tp%d/%d): stored %d KV block(s) to sapwood-kv",
-                self.tp_rank, self.tp_size, stored_count,
-            )
+            else:
+                self._send_batch_items(self._client, batch_items)
         self._store_buffers.clear()
         self._pending = None
 
@@ -642,6 +692,17 @@ class SapwoodWorker:
         return
 
     def shutdown(self) -> None:
+        if self._store_queue is not None and self._store_thread is not None:
+            try:
+                self._store_queue.put(None, timeout=2.0)
+            except Exception:
+                pass
+            self._store_thread.join(timeout=5.0)
+        if self._async_client is not None:
+            try:
+                self._async_client.close()
+            except Exception:
+                pass
         try:
             self._client.close()
         except Exception:

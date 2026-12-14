@@ -123,14 +123,17 @@ auto KV cache sizing):
   hot GPU window using pinned anchors + recency + lexical relevance
   (token-overlap **Jaccard** or IDF-weighted **Okapi BM25**, plus a pluggable
   semantic `scorer=` hook).
-- **OpenAI sliding-window proxy** (`proxy.py`) — `sapwood-proxy`; 100% stdlib
-  HTTP/1.1 + SSE proxy that auto-discovers `max_model_len` from upstream
-  `/v1/models`, supports multi-model upstream routing (`--upstreams`), uses
-  `/tokenize` for exact counts, compacts long conversations with
-  prefix-cache-preserving hysteresis (`target_fill_ratio=0.75`) and cut-point
-  validation, middle-truncates oversized tool outputs / single-unit overflows
-  deterministically, injects BM25-retrieved dropped turns into the final user
-  message, and enforces body-size and concurrency limits.
+- **OpenAI sliding-window proxy & Web UI** (`proxy.py`, `proxy_ui.py`) —
+  `sapwood-proxy`; 100% stdlib HTTP/1.1 + SSE proxy with a built-in Web Admin
+  Dashboard at `/ui`, Prometheus `/metrics`, dynamic model-endpoint management
+  with optional `--state-file` persistence, prefix-sticky multi-replica routing
+  and automatic failover, `/v1/models` `max_model_len` auto-discovery,
+  `/tokenize` exact counting, hysteresis compaction (`target_fill_ratio=0.75`),
+  deterministic middle-truncation, BM25 retrieval over dropped turns, and
+  body-size/concurrency guards.
+- **CLI Admin Tool** (`cli.py`) — `sapwood-ctl` (`ping`, `stats`, `sessions`,
+  `gc`, `evict`) for quick terminal inspection and maintenance of
+  `sapwood-kv-server`.
 - **vLLM connector** (`vllm_adapter.py`) — a `KVConnectorBase_V1` +
   `SupportsHMA` subclass wired against the vLLM V1 API (scheduler + worker
   sides, TP-sharded `:tp<r>of<N>` block IDs, sessionless cumulative SHA-256
@@ -567,12 +570,14 @@ model; this layer stays model-free and fully testable.
 python3 -m pytest -q
 ```
 
-191 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
+196 stdlib tests pass out of the box (storage, integrity/eviction/GC, framed
 protocol & batch verbs over real sockets, TLS/mTLS & token auth, CLI
 healthcheck/SIGTERM, server end-to-end, retrieval & BM25, CacheBlend planning,
-Valkey backend/RESP2, regression suite, and non-tensor adapter tests). An
-additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
-`torch` is installed (and are skipped otherwise).
+Valkey backend/RESP2, Web UI / dynamic endpoints / Prometheus `/metrics` /
+async worker store / multi-replica failover / `sapwood-ctl`, regression suite,
+and non-tensor adapter tests). An additional 3 PyTorch-dependent tests in
+`tests/test_adapter.py` run when `torch` is installed (and are skipped
+otherwise).
 
 ## Configuration
 
@@ -603,7 +608,10 @@ additional 3 PyTorch-dependent tests in `tests/test_adapter.py` run when
 | `recompute_fraction` | `config.ClientConfig` | CacheBlend selective-recompute budget (default `0.15`) |
 | `auth_token` / `tls*` | `config.ClientConfig` / `KVCacheClient` | client bearer token and TLS/mTLS transport settings |
 | `--upstream` / `SAPWOOD_PROXY_UPSTREAM` | `sapwood-proxy` | default upstream vLLM base URL (default `http://vllm-inkling2:8000`) |
-| `--upstreams` / `SAPWOOD_PROXY_UPSTREAMS` | `sapwood-proxy` | optional per-model upstream routing (`model=url,model2=url2` or JSON object) |
+| `--upstreams` / `SAPWOOD_PROXY_UPSTREAMS` | `sapwood-proxy` | optional per-model upstream routing (`model=url1\|url2,model2=url` or JSON object; supports prefix-sticky multi-replica failover) |
+| `--state-file` / `SAPWOOD_PROXY_STATE_FILE` | `sapwood-proxy` | optional JSON file persisting UI-managed upstream endpoints across restarts |
+| `--admin-token` / `SAPWOOD_PROXY_ADMIN_TOKEN` | `sapwood-proxy` | optional bearer token protecting `/admin/api/*` mutations & KV maintenance (also `--admin-token-file`) |
+| `--kv-server` / `SAPWOOD_PROXY_KV_SERVER` | `sapwood-proxy` | optional `sapwood-kv-server` `host:port` for `/ui` dashboard stats, `/metrics`, GC & eviction |
 | `--max-context-tokens` / `SAPWOOD_PROXY_MAX_CONTEXT_TOKENS` | `sapwood-proxy` | override model context limit (`0` = auto-discover from `/v1/models`) |
 | `--reserve-output-tokens` / `SAPWOOD_PROXY_RESERVE_OUTPUT_TOKENS` | `sapwood-proxy` | output token headroom reserved below context limit (default `8192`) |
 | `--target-fill-ratio` / `SAPWOOD_PROXY_TARGET_FILL_RATIO` | `sapwood-proxy` | hysteresis low-water fill ratio after compaction (default `0.75`) |

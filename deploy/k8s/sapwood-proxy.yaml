@@ -1,3 +1,19 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sapwood-proxy-state-pvc
+  namespace: sapwood
+  labels:
+    app.kubernetes.io/name: sapwood-proxy
+    app.kubernetes.io/part-of: sapwood
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rbd-nvme-retain
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +25,9 @@ metadata:
     app.kubernetes.io/part-of: sapwood
 spec:
   replicas: 1
+  # ReadWriteOnce state PVC requires Recreate
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: sapwood-proxy
@@ -69,6 +88,16 @@ spec:
               value: "0.35"
             - name: SAPWOOD_PROXY_UPSTREAM_TIMEOUT
               value: "600.0"
+            # Connect Web UI (/ui) & /metrics to sapwood-kv-server
+            - name: SAPWOOD_PROXY_KV_SERVER
+              value: "sapwood-kv:7676"
+            - name: SAPWOOD_AUTH_TOKEN_FILE
+              value: "/etc/sapwood/token"
+            # Persist UI-managed endpoints & require admin token for /admin/api/* writes
+            - name: SAPWOOD_PROXY_STATE_FILE
+              value: "/data/proxy/state.json"
+            - name: SAPWOOD_PROXY_ADMIN_TOKEN_FILE
+              value: "/etc/sapwood/token"
             - name: SAPWOOD_PROXY_LOG_LEVEL
               value: "INFO"
           securityContext:
@@ -98,6 +127,23 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 3
+          volumeMounts:
+            - name: auth-token
+              mountPath: /etc/sapwood
+              readOnly: true
+            - name: proxy-state
+              mountPath: /data/proxy
+      volumes:
+        - name: auth-token
+          secret:
+            secretName: sapwood-auth
+            defaultMode: 0440
+            items:
+              - key: token
+                path: token
+        - name: proxy-state
+          persistentVolumeClaim:
+            claimName: sapwood-proxy-state-pvc
 ---
 apiVersion: v1
 kind: Service

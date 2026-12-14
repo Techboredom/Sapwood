@@ -27,24 +27,30 @@ hits in vLLM and Sapwood:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, deque
 import copy
 import hashlib
+import hmac
 import http.client
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import signal
 import ssl
 import sys
+import tempfile
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .config import resolve_auth_token
+from .protocol import KVCacheClient
+from .proxy_ui import DASHBOARD_HTML
 from .retrieval import bm25_score, compute_idf
 
 log = logging.getLogger("sapwood.proxy")
@@ -68,8 +74,20 @@ _HOP_BY_HOP = frozenset({
 # ---------------------------------------------------------------------------
 
 
-def parse_model_upstreams(raw: str) -> dict[str, str]:
-    """Parse ``SAPWOOD_PROXY_UPSTREAMS`` (``model=url,model2=url2`` or JSON object)."""
+def _normalize_upstream_urls(val: str | list[str]) -> list[str]:
+    """Normalize a single URL string (optionally ``|``-delimited) or list into clean URLs."""
+    if isinstance(val, list):
+        raw_list = [str(u).strip().rstrip("/") for u in val]
+    else:
+        raw_list = [part.strip().rstrip("/") for part in str(val).split("|")]
+    urls = [u for u in raw_list if u]
+    if not urls:
+        raise ValueError(f"Invalid upstream URL list: {val!r}")
+    return list(dict.fromkeys(urls))
+
+
+def parse_model_upstreams(raw: str) -> dict[str, str | list[str]]:
+    """Parse ``SAPWOOD_PROXY_UPSTREAMS`` (``model=url,model2=url1|url2`` or JSON object)."""
     text = (raw or "").strip()
     if not text:
         return {}
@@ -77,13 +95,17 @@ def parse_model_upstreams(raw: str) -> dict[str, str]:
         parsed = json.loads(text)
         if not isinstance(parsed, dict):
             raise ValueError("SAPWOOD_PROXY_UPSTREAMS JSON must be an object mapping model -> url")
-        out: dict[str, str] = {}
+        out: dict[str, str | list[str]] = {}
         for k, v in parsed.items():
             model = str(k).strip()
-            url = str(v).strip().rstrip("/")
-            if not model or not url:
+            if not model:
                 raise ValueError(f"Invalid model upstream entry: {k!r}={v!r}")
-            out[model] = url
+            if isinstance(v, list):
+                urls = _normalize_upstream_urls(v)
+                out[model] = urls[0] if len(urls) == 1 else urls
+            else:
+                urls = _normalize_upstream_urls(str(v))
+                out[model] = urls[0] if len(urls) == 1 else urls
         return out
     out = {}
     for entry in text.split(","):
@@ -92,13 +114,29 @@ def parse_model_upstreams(raw: str) -> dict[str, str]:
             continue
         if "=" not in part:
             raise ValueError(f"Invalid SAPWOOD_PROXY_UPSTREAMS entry (expected model=url): {part!r}")
-        model, url = part.split("=", 1)
+        model, url_spec = part.split("=", 1)
         model = model.strip()
-        url = url.strip().rstrip("/")
-        if not model or not url:
+        if not model or not url_spec.strip():
             raise ValueError(f"Invalid SAPWOOD_PROXY_UPSTREAMS entry: {part!r}")
-        out[model] = url
+        urls = _normalize_upstream_urls(url_spec)
+        out[model] = urls[0] if len(urls) == 1 else urls
     return out
+
+
+def parse_host_port(spec: str, default_port: int = 7676) -> tuple[str, int]:
+    """Parse ``host:port`` or ``host`` into ``(host, port)``."""
+    raw = (spec or "").strip()
+    if not raw:
+        raise ValueError("empty host:port")
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if not parsed.hostname:
+            raise ValueError(f"invalid server address: {spec!r}")
+        return parsed.hostname, int(parsed.port or default_port)
+    if ":" in raw and not raw.endswith("]"):
+        host, port_s = raw.rsplit(":", 1)
+        return host.strip("[]"), int(port_s)
+    return raw.strip("[]"), int(default_port)
 
 
 @dataclass
@@ -108,8 +146,8 @@ class ProxyConfig:
     host: str = "0.0.0.0"
     port: int = 8000
     upstream_url: str = "http://vllm-inkling2:8000"
-    # Optional per-model upstream routing: {"model-name": "http://host:port"}
-    model_upstreams: dict[str, str] = field(default_factory=dict)
+    # Optional per-model upstream routing: {"model-name": "http://host:port" | ["http://h1:8000", "http://h2:8000"]}
+    model_upstreams: dict[str, str | list[str]] = field(default_factory=dict)
     # 0 = auto-discover per model from upstream GET /v1/models
     max_context_tokens: int = 0
     # Fallback context limit if /v1/models does not report max_model_len
@@ -137,6 +175,17 @@ class ProxyConfig:
     max_connections: int = 256
     # Optional Bearer API key for upstream vLLM (/v1/models, /tokenize)
     upstream_api_key: str | None = None
+    # Optional JSON file for persisting UI-managed upstream endpoints across restarts
+    state_file: str | None = None
+    # Optional shared-secret bearer token protecting /admin/api/* write/maintenance endpoints
+    admin_token: str | None = None
+    # Optional sapwood-kv-server address (host:port) for dashboard status, /metrics, GC & evict
+    kv_server: str | None = None
+    kv_server_auth_token: str | None = None
+    kv_server_tls: bool = False
+    kv_server_tls_cafile: str | None = None
+    # Cooldown in seconds before retrying a replica marked unhealthy after consecutive failures
+    failover_cooldown_seconds: float = 15.0
 
     def __post_init__(self) -> None:
         if not (0 <= int(self.port) <= 65535):
@@ -957,6 +1006,94 @@ class UpstreamClient:
         self._model_lock = threading.Lock()
         self._model_limits: dict[str, int] = {}
         self._model_fetched_at: float = 0.0
+        self._health_lock = threading.Lock()
+        self._consecutive_failures: int = 0
+        self._unhealthy_until: float = 0.0
+        self._last_error: str | None = None
+
+    def mark_success(self) -> None:
+        with self._health_lock:
+            self._consecutive_failures = 0
+            self._unhealthy_until = 0.0
+            self._last_error = None
+
+    def mark_failure(self, err: str = "") -> None:
+        cooldown = max(1.0, float(self.config.failover_cooldown_seconds))
+        with self._health_lock:
+            self._consecutive_failures += 1
+            self._last_error = err or "upstream error"
+            if self._consecutive_failures >= 1:
+                self._unhealthy_until = time.monotonic() + cooldown
+
+    def is_healthy(self) -> bool:
+        with self._health_lock:
+            return time.monotonic() >= self._unhealthy_until
+
+    def probe(self, *, auth_header: str | None = None) -> dict[str, Any]:
+        """Probe ``GET /v1/models`` and return health, latency_ms, and models."""
+        t0 = time.monotonic()
+        conn = None
+        try:
+            conn = self.open_connection(timeout=min(5.0, self.config.tokenize_timeout))
+            conn.request(
+                "GET",
+                self._full_path("/v1/models"),
+                headers=self._auth_headers(auth_header),
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            if resp.status != 200:
+                self.mark_failure(f"HTTP {resp.status}")
+                return {
+                    "url": self.upstream_url,
+                    "healthy": False,
+                    "latency_ms": lat_ms,
+                    "error": f"HTTP {resp.status}",
+                    "models": [],
+                }
+            data = json.loads(body.decode("utf-8"))
+            items = [it for it in (data.get("data", []) or []) if isinstance(it, dict)]
+            limits: dict[str, int] = {}
+            models_summary: list[dict[str, Any]] = []
+            for item in items:
+                mid = item.get("id")
+                mlen = item.get("max_model_len")
+                if mid:
+                    models_summary.append({
+                        "id": str(mid),
+                        "max_model_len": int(mlen) if isinstance(mlen, int) and mlen > 0 else None,
+                    })
+                    if isinstance(mlen, int) and mlen > 0:
+                        limits[str(mid)] = mlen
+            if limits:
+                with self._model_lock:
+                    self._model_limits = limits
+                    self._model_fetched_at = time.monotonic()
+            self.mark_success()
+            return {
+                "url": self.upstream_url,
+                "healthy": True,
+                "latency_ms": lat_ms,
+                "error": None,
+                "models": models_summary,
+            }
+        except Exception as e:
+            lat_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            self.mark_failure(str(e))
+            return {
+                "url": self.upstream_url,
+                "healthy": False,
+                "latency_ms": lat_ms,
+                "error": str(e),
+                "models": [],
+            }
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _auth_headers(self, auth_header: str | None = None) -> dict[str, str]:
         if auth_header:
@@ -1121,6 +1258,49 @@ class UpstreamClient:
                     pass
 
 
+class ProxyStats:
+    """Thread-safe telemetry counters and recent chat request ring buffer."""
+
+    def __init__(self, max_recent: int = 50):
+        self._lock = threading.Lock()
+        self._started_at = time.monotonic()
+        self.counters: dict[str, int] = {
+            "requests_total": 0,
+            "chat_requests_total": 0,
+            "windowed_requests_total": 0,
+            "dropped_units_total": 0,
+            "retrieved_turns_total": 0,
+            "truncated_messages_total": 0,
+            "upstream_errors_total": 0,
+            "failovers_total": 0,
+            "rejected_413_total": 0,
+            "rejected_503_total": 0,
+        }
+        self._recent: deque[dict[str, Any]] = deque(maxlen=max_recent)
+
+    def inc(self, key: str, delta: int = 1) -> None:
+        if delta == 0:
+            return
+        with self._lock:
+            self.counters[key] = self.counters.get(key, 0) + delta
+
+    def record_chat(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._recent.appendleft(entry)
+
+    def snapshot(self, *, tracked_conversations: int = 0) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "uptime_seconds": round(time.monotonic() - self._started_at, 2),
+                "tracked_conversations": tracked_conversations,
+                **self.counters,
+            }
+
+    def recent_requests(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._recent)
+
+
 # ---------------------------------------------------------------------------
 # Threading HTTP Proxy Server
 # ---------------------------------------------------------------------------
@@ -1132,38 +1312,351 @@ class SapwoodProxyServer(ThreadingHTTPServer):
 
     def __init__(self, config: ProxyConfig):
         self.config = config
+        self._routes_lock = threading.RLock()
         self.upstream = UpstreamClient(config, config.upstream_url)
-        by_url: dict[str, UpstreamClient] = {self.upstream.upstream_url: self.upstream}
-        self.upstreams_by_model: dict[str, UpstreamClient] = {}
-        for model_name, url in config.model_upstreams.items():
-            norm_url = url.rstrip("/")
-            client = by_url.get(norm_url)
-            if client is None:
-                client = UpstreamClient(config, norm_url)
-                by_url[norm_url] = client
-            self.upstreams_by_model[model_name] = client
-        self.all_upstreams: list[UpstreamClient] = list(by_url.values())
+        self._clients_by_url: dict[str, UpstreamClient] = {
+            self.upstream.upstream_url: self.upstream
+        }
+        # model -> list of replica UpstreamClients (supports prefix-sticky routing & failover)
+        self.upstreams_by_model: dict[str, list[UpstreamClient]] = {}
+        self._model_urls: dict[str, list[str]] = {}
+        self.all_upstreams: list[UpstreamClient] = [self.upstream]
+
+        # Seed from config.model_upstreams, then overlay any persisted state_file
+        for model_name, url_spec in config.model_upstreams.items():
+            self._set_route_unlocked(model_name, _normalize_upstream_urls(url_spec))
+        if config.state_file:
+            self._load_state_file()
+
         self.window_manager = ConversationWindowManager(config)
+        self.stats = ProxyStats()
         self._conn_sem = threading.Semaphore(int(config.max_connections))
         super().__init__((config.host, config.port), _ProxyRequestHandler)
 
-    def resolve_upstream(self, model: str | None) -> UpstreamClient:
-        """Select the upstream client for *model*, falling back to default."""
-        if model:
-            direct = self.upstreams_by_model.get(model)
-            if direct is not None:
-                return direct
-            for client in self.all_upstreams:
-                if client.has_cached_model(model):
-                    return client
-        return self.upstream
+    def _get_or_create_client_unlocked(self, url: str) -> UpstreamClient:
+        norm = url.rstrip("/")
+        client = self._clients_by_url.get(norm)
+        if client is None:
+            client = UpstreamClient(self.config, norm)
+            self._clients_by_url[norm] = client
+        return client
+
+    def _rebuild_all_upstreams_unlocked(self) -> None:
+        seen: dict[str, UpstreamClient] = {self.upstream.upstream_url: self.upstream}
+        for clients in self.upstreams_by_model.values():
+            for c in clients:
+                seen[c.upstream_url] = c
+        self.all_upstreams = list(seen.values())
+
+    def _set_route_unlocked(self, model: str, urls: list[str]) -> None:
+        clients = [self._get_or_create_client_unlocked(u) for u in urls]
+        self._model_urls[model] = [c.upstream_url for c in clients]
+        self.upstreams_by_model[model] = clients
+        self._rebuild_all_upstreams_unlocked()
+
+    def _load_state_file(self) -> None:
+        if not self.config.state_file:
+            return
+        path = Path(self.config.state_file)
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            routes = data.get("model_upstreams") if isinstance(data, dict) else None
+            if isinstance(routes, dict):
+                with self._routes_lock:
+                    for model, url_spec in routes.items():
+                        try:
+                            self._set_route_unlocked(str(model), _normalize_upstream_urls(url_spec))
+                        except ValueError as e:
+                            log.warning("skipping invalid persisted route %r: %s", model, e)
+        except Exception as e:
+            log.warning("failed to load proxy state file %s: %s", path, e)
+
+    def _save_state_file_unlocked(self) -> None:
+        if not self.config.state_file:
+            return
+        path = Path(self.config.state_file)
+        payload = json.dumps(
+            {
+                "version": 1,
+                "model_upstreams": {
+                    m: (urls[0] if len(urls) == 1 else list(urls))
+                    for m, urls in self._model_urls.items()
+                },
+            },
+            indent=2,
+        ).encode("utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(payload)
+                    f.flush()
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except Exception as e:
+            log.warning("failed to persist proxy state file %s: %s", path, e)
+
+    def add_endpoint(self, model: str, urls: str | list[str]) -> dict[str, Any]:
+        """Dynamically add or update a model -> upstream URL(s) route."""
+        model = str(model).strip()
+        if not model:
+            raise ValueError("model must be non-empty")
+        norm_urls = _normalize_upstream_urls(urls)
+        with self._routes_lock:
+            self._set_route_unlocked(model, norm_urls)
+            self._save_state_file_unlocked()
+            return {"model": model, "urls": list(self._model_urls[model])}
+
+    def remove_endpoint(self, model: str) -> bool:
+        """Dynamically remove a model route."""
+        model = str(model).strip()
+        with self._routes_lock:
+            existed = model in self.upstreams_by_model
+            self.upstreams_by_model.pop(model, None)
+            self._model_urls.pop(model, None)
+            if existed:
+                self._rebuild_all_upstreams_unlocked()
+                self._save_state_file_unlocked()
+            return existed
+
+    def list_endpoints_config(self) -> list[dict[str, Any]]:
+        with self._routes_lock:
+            out: list[dict[str, Any]] = [
+                {"model": "(default)", "urls": [self.upstream.upstream_url], "is_default": True}
+            ]
+            for model, urls in sorted(self._model_urls.items()):
+                out.append({"model": model, "urls": list(urls), "is_default": False})
+            return out
+
+    def probe_all_endpoints(self, *, auth_header: str | None = None) -> list[dict[str, Any]]:
+        """Probe each unique upstream once and return per-route health + models."""
+        with self._routes_lock:
+            all_clients = list(self.all_upstreams)
+            routes = [("(default)", [self.upstream], True)] + [
+                (m, list(clients), False) for m, clients in sorted(self.upstreams_by_model.items())
+            ]
+        probed: dict[str, dict[str, Any]] = {}
+        for client in all_clients:
+            probed[client.upstream_url] = client.probe(auth_header=auth_header)
+        return [
+            {
+                "model": model,
+                "is_default": is_default,
+                "upstreams": [probed[c.upstream_url] for c in clients],
+            }
+            for model, clients, is_default in routes
+        ]
+
+    def resolve_upstreams(
+        self,
+        model: str | None,
+        *,
+        sticky_key: str | None = None,
+    ) -> list[UpstreamClient]:
+        """Return ordered candidate upstreams for *model* using prefix-sticky
+        selection across healthy replicas with automatic failover."""
+        with self._routes_lock:
+            pool: list[UpstreamClient] | None = None
+            if model:
+                direct = self.upstreams_by_model.get(model)
+                if direct:
+                    pool = list(direct)
+                else:
+                    matched = [c for c in self.all_upstreams if c.has_cached_model(model)]
+                    if matched:
+                        pool = matched
+            if not pool:
+                pool = [self.upstream]
+
+        if len(pool) == 1:
+            return pool
+
+        # Deterministic prefix-sticky starting offset so multi-turn chats stick
+        # to the same vLLM replica's hot GPU KV prefix cache.
+        if sticky_key:
+            digest = hashlib.sha256(sticky_key.encode("utf-8")).digest()
+            start = int.from_bytes(digest[:4], "big") % len(pool)
+        else:
+            start = 0
+        rotated = pool[start:] + pool[:start]
+        healthy = [c for c in rotated if c.is_healthy()]
+        unhealthy = [c for c in rotated if not c.is_healthy()]
+        return healthy + unhealthy
+
+    def resolve_upstream(
+        self,
+        model: str | None,
+        *,
+        sticky_key: str | None = None,
+    ) -> UpstreamClient:
+        """Select the primary upstream client for *model*, falling back to default."""
+        return self.resolve_upstreams(model, sticky_key=sticky_key)[0]
+
+    # -- optional sapwood-kv-server client helpers -------------------------
+    def _make_kv_client(self) -> KVCacheClient | None:
+        if not self.config.kv_server:
+            return None
+        host, port = parse_host_port(self.config.kv_server, default_port=7676)
+        return KVCacheClient(
+            host=host,
+            port=port,
+            timeout=5.0,
+            auth_token=self.config.kv_server_auth_token,
+            tls=self.config.kv_server_tls,
+            tls_cafile=self.config.kv_server_tls_cafile,
+        )
+
+    def kv_status(self) -> dict[str, Any]:
+        if not self.config.kv_server:
+            return {"configured": False, "healthy": False}
+        try:
+            client = self._make_kv_client()
+            assert client is not None
+            with client:
+                st = client.stats()
+            return {
+                "configured": True,
+                "healthy": True,
+                "address": self.config.kv_server,
+                "stats": st,
+            }
+        except Exception as e:
+            return {
+                "configured": True,
+                "healthy": False,
+                "address": self.config.kv_server,
+                "error": str(e),
+            }
+
+    def kv_gc_orphans(self) -> dict[str, Any]:
+        client = self._make_kv_client()
+        if client is None:
+            raise RuntimeError("kv_server is not configured")
+        with client:
+            return client.gc_orphans()
+
+    def kv_evict(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_age_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        client = self._make_kv_client()
+        if client is None:
+            raise RuntimeError("kv_server is not configured")
+        with client:
+            return client.evict(max_bytes=max_bytes, max_age_seconds=max_age_seconds)
+
+    def render_prometheus_metrics(self) -> str:
+        """Render Prometheus text exposition metrics for proxy + optional KV server."""
+        tracked = len(self.window_manager._cuts)
+        snap = self.stats.snapshot(tracked_conversations=tracked)
+        with self._routes_lock:
+            upstreams_count = len(self.all_upstreams)
+            routes_count = len(self.upstreams_by_model)
+
+        lines = [
+            "# HELP sapwood_proxy_uptime_seconds Proxy uptime in seconds.",
+            "# TYPE sapwood_proxy_uptime_seconds gauge",
+            f"sapwood_proxy_uptime_seconds {snap['uptime_seconds']}",
+            "# HELP sapwood_proxy_requests_total Total HTTP requests handled by sapwood-proxy.",
+            "# TYPE sapwood_proxy_requests_total counter",
+            f"sapwood_proxy_requests_total {snap['requests_total']}",
+            "# HELP sapwood_proxy_chat_requests_total Total /v1/chat/completions requests.",
+            "# TYPE sapwood_proxy_chat_requests_total counter",
+            f"sapwood_proxy_chat_requests_total {snap['chat_requests_total']}",
+            "# HELP sapwood_proxy_compactions_total Chat requests where sliding-window compaction or truncation applied.",
+            "# TYPE sapwood_proxy_compactions_total counter",
+            f"sapwood_proxy_compactions_total {snap['windowed_requests_total']}",
+            "# HELP sapwood_proxy_dropped_units_total Total conversation units dropped across compacted requests.",
+            "# TYPE sapwood_proxy_dropped_units_total counter",
+            f"sapwood_proxy_dropped_units_total {snap['dropped_units_total']}",
+            "# HELP sapwood_proxy_bm25_retrievals_total Total omitted turns retrieved via BM25.",
+            "# TYPE sapwood_proxy_bm25_retrievals_total counter",
+            f"sapwood_proxy_bm25_retrievals_total {snap['retrieved_turns_total']}",
+            "# HELP sapwood_proxy_truncations_total Total oversized messages middle-truncated.",
+            "# TYPE sapwood_proxy_truncations_total counter",
+            f"sapwood_proxy_truncations_total {snap['truncated_messages_total']}",
+            "# HELP sapwood_proxy_upstream_errors_total Total upstream gateway errors.",
+            "# TYPE sapwood_proxy_upstream_errors_total counter",
+            f"sapwood_proxy_upstream_errors_total {snap['upstream_errors_total']}",
+            "# HELP sapwood_proxy_failovers_total Total automatic upstream replica failovers.",
+            "# TYPE sapwood_proxy_failovers_total counter",
+            f"sapwood_proxy_failovers_total {snap['failovers_total']}",
+            "# HELP sapwood_proxy_tracked_conversations Active conversations tracked in hysteresis window cache.",
+            "# TYPE sapwood_proxy_tracked_conversations gauge",
+            f"sapwood_proxy_tracked_conversations {tracked}",
+            "# HELP sapwood_proxy_upstreams_configured Number of distinct upstream servers configured.",
+            "# TYPE sapwood_proxy_upstreams_configured gauge",
+            f"sapwood_proxy_upstreams_configured {upstreams_count}",
+            "# HELP sapwood_proxy_model_routes_configured Number of explicit model routes configured.",
+            "# TYPE sapwood_proxy_model_routes_configured gauge",
+            f"sapwood_proxy_model_routes_configured {routes_count}",
+        ]
+
+        if self.config.kv_server:
+            kv = self.kv_status()
+            up_val = 1 if kv.get("healthy") else 0
+            lines.extend([
+                "# HELP sapwood_kv_up Whether sapwood-kv-server is reachable (1 = up, 0 = down).",
+                "# TYPE sapwood_kv_up gauge",
+                f"sapwood_kv_up {up_val}",
+            ])
+            if kv.get("healthy"):
+                s = kv.get("stats") or {}
+                lines.extend([
+                    "# HELP sapwood_kv_blocks Number of KV blocks currently stored.",
+                    "# TYPE sapwood_kv_blocks gauge",
+                    f"sapwood_kv_blocks {int(s.get('total_blocks', 0))}",
+                    "# HELP sapwood_kv_bytes_used Total bytes used by stored KV blocks.",
+                    "# TYPE sapwood_kv_bytes_used gauge",
+                    f"sapwood_kv_bytes_used {int(s.get('total_bytes', 0))}",
+                    "# HELP sapwood_kv_sessions Number of active sessions in sapwood-kv-server.",
+                    "# TYPE sapwood_kv_sessions gauge",
+                    f"sapwood_kv_sessions {int(s.get('session_count', 0))}",
+                    "# HELP sapwood_kv_active_connections Active TCP/TLS client connections on sapwood-kv-server.",
+                    "# TYPE sapwood_kv_active_connections gauge",
+                    f"sapwood_kv_active_connections {int(s.get('active_connections', 0))}",
+                    "# HELP sapwood_kv_stores_total Total blocks stored.",
+                    "# TYPE sapwood_kv_stores_total counter",
+                    f"sapwood_kv_stores_total {int(s.get('stores_total', 0))}",
+                    "# HELP sapwood_kv_loads_hit_total Total block load hits.",
+                    "# TYPE sapwood_kv_loads_hit_total counter",
+                    f"sapwood_kv_loads_hit_total {int(s.get('loads_hit', 0))}",
+                    "# HELP sapwood_kv_loads_miss_total Total block load misses.",
+                    "# TYPE sapwood_kv_loads_miss_total counter",
+                    f"sapwood_kv_loads_miss_total {int(s.get('loads_miss', 0))}",
+                    "# HELP sapwood_kv_loads_corrupted_total Total corrupted blocks detected on load.",
+                    "# TYPE sapwood_kv_loads_corrupted_total counter",
+                    f"sapwood_kv_loads_corrupted_total {int(s.get('loads_corrupted', 0))}",
+                    "# HELP sapwood_kv_evictions_total Total blocks evicted by LRU/TTL.",
+                    "# TYPE sapwood_kv_evictions_total counter",
+                    f"sapwood_kv_evictions_total {int(s.get('evictions_total', 0))}",
+                ])
+                if s.get("max_cache_bytes") is not None:
+                    lines.extend([
+                        "# HELP sapwood_kv_max_bytes Configured cache quota in bytes.",
+                        "# TYPE sapwood_kv_max_bytes gauge",
+                        f"sapwood_kv_max_bytes {int(s['max_cache_bytes'])}",
+                    ])
+        return "\n".join(lines) + "\n"
 
     def aggregate_models(self, *, auth_header: str | None = None) -> tuple[int, dict[str, Any]]:
         """Aggregate ``GET /v1/models`` across all configured upstreams."""
         combined: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         succeeded = 0
-        for client in self.all_upstreams:
+        with self._routes_lock:
+            clients = list(self.all_upstreams)
+        for client in clients:
             items = client.fetch_models(auth_header=auth_header)
             if items is None:
                 continue
@@ -1214,6 +1707,138 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_text(self, status: int, text: str, content_type: str = "text/plain; charset=utf-8") -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_admin_auth(self) -> bool:
+        expected = self.server.config.admin_token
+        if not expected:
+            return True
+        raw_auth = (self.headers.get("Authorization") or "").strip()
+        provided = raw_auth[7:].strip() if raw_auth.lower().startswith("bearer ") else raw_auth
+        if not provided:
+            provided = (self.headers.get("X-Sapwood-Admin-Token") or "").strip()
+        if provided and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return True
+        self._send_json(401, {"error": {"message": "invalid or missing admin token", "type": "unauthorized"}})
+        return False
+
+    def _handle_admin_api(self, method: str, path_only: str) -> bool:
+        """Handle ``/ui``, ``/metrics``, and ``/admin/api/*`` locally. Returns True if handled."""
+        if method == "GET" and path_only == "/":
+            self.send_response(302)
+            self.send_header("Location", "/ui")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+
+        if method == "GET" and path_only in ("/ui", "/ui/"):
+            self._send_text(200, DASHBOARD_HTML, "text/html; charset=utf-8")
+            return True
+
+        if method == "GET" and path_only == "/metrics":
+            self._send_text(
+                200,
+                self.server.render_prometheus_metrics(),
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+            return True
+
+        if not path_only.startswith("/admin/api/"):
+            return False
+
+        auth_header = self.headers.get("Authorization")
+        # Read-only status/endpoints listing
+        if method == "GET" and path_only == "/admin/api/status":
+            tracked = len(self.server.window_manager._cuts)
+            self._send_json(200, {
+                "proxy": self.server.stats.snapshot(tracked_conversations=tracked),
+                "state_file": self.server.config.state_file,
+                "endpoints": self.server.probe_all_endpoints(auth_header=auth_header if not self.server.config.admin_token else None),
+                "kv_server": self.server.kv_status(),
+                "recent_requests": self.server.stats.recent_requests(),
+            })
+            return True
+
+        if method == "GET" and path_only == "/admin/api/endpoints":
+            self._send_json(200, {"endpoints": self.server.list_endpoints_config()})
+            return True
+
+        # Mutating / active probe / maintenance endpoints require admin_token when configured
+        if not self._check_admin_auth():
+            return True
+
+        try:
+            body = self._read_request_body()
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                self._send_json(400, {"error": {"message": "JSON object required", "type": "bad_request"}})
+                return True
+        except _RequestTooLargeError as e:
+            self._send_json(413, {"error": {"message": str(e), "type": "request_too_large"}})
+            return True
+        except Exception as e:
+            self._send_json(400, {"error": {"message": f"invalid JSON: {e}", "type": "bad_request"}})
+            return True
+
+        if method == "POST" and path_only == "/admin/api/endpoints":
+            model = data.get("model")
+            urls = data.get("urls") if data.get("urls") is not None else data.get("url")
+            if not model or not urls:
+                self._send_json(400, {"error": {"message": "model and url (or urls) are required", "type": "bad_request"}})
+                return True
+            try:
+                saved = self.server.add_endpoint(str(model), urls)
+                self._send_json(200, {"status": "ok", **saved})
+            except ValueError as e:
+                self._send_json(400, {"error": {"message": str(e), "type": "bad_request"}})
+            return True
+
+        if method in ("DELETE", "POST") and path_only in ("/admin/api/endpoints", "/admin/api/endpoints/delete"):
+            model = data.get("model")
+            if not model:
+                self._send_json(400, {"error": {"message": "model is required", "type": "bad_request"}})
+                return True
+            removed = self.server.remove_endpoint(str(model))
+            self._send_json(200 if removed else 404, {"status": "ok" if removed else "not_found", "model": str(model)})
+            return True
+
+        if method == "POST" and path_only == "/admin/api/endpoints/probe":
+            raw_url = str(data.get("url") or "").strip()
+            if not raw_url:
+                self._send_json(400, {"error": {"message": "url is required", "type": "bad_request"}})
+                return True
+            try:
+                probe_client = UpstreamClient(self.server.config, raw_url)
+                self._send_json(200, probe_client.probe())
+            except ValueError as e:
+                self._send_json(400, {"error": {"message": str(e), "type": "bad_request"}})
+            return True
+
+        if method == "POST" and path_only == "/admin/api/kv/gc":
+            try:
+                self._send_json(200, self.server.kv_gc_orphans())
+            except Exception as e:
+                self._send_json(502, {"error": {"message": str(e), "type": "bad_gateway"}})
+            return True
+
+        if method == "POST" and path_only == "/admin/api/kv/evict":
+            try:
+                max_bytes = int(data["max_bytes"]) if data.get("max_bytes") is not None else None
+                max_age = float(data["max_age_seconds"]) if data.get("max_age_seconds") is not None else None
+                self._send_json(200, self.server.kv_evict(max_bytes=max_bytes, max_age_seconds=max_age))
+            except Exception as e:
+                self._send_json(502, {"error": {"message": str(e), "type": "bad_gateway"}})
+            return True
+
+        self._send_json(404, {"error": {"message": f"unknown admin endpoint: {path_only}", "type": "not_found"}})
+        return True
+
     def _read_request_body(self) -> bytes:
         max_bytes = int(self.server.config.max_request_body_bytes)
         cl = self.headers.get("Content-Length")
@@ -1258,12 +1883,22 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         # Local proxy liveness probe (always bypasses concurrency cap)
         if method == "GET" and self.path == "/healthz":
             health: dict[str, Any] = {"status": "ok", "upstream": self.server.config.upstream_url}
-            if self.server.config.model_upstreams:
-                health["upstreams"] = dict(self.server.config.model_upstreams)
+            with self.server._routes_lock:
+                if self.server._model_urls:
+                    health["upstreams"] = {
+                        m: (u[0] if len(u) == 1 else list(u))
+                        for m, u in self.server._model_urls.items()
+                    }
             self._send_json(200, health)
             return
 
+        path_only = self.path.split("?", 1)[0]
+        if self._handle_admin_api(method, path_only):
+            return
+
+        self.server.stats.inc("requests_total", 1)
         if not self.server._conn_sem.acquire(blocking=False):
+            self.server.stats.inc("rejected_503_total", 1)
             self._send_json(
                 503,
                 {"error": {"message": "proxy concurrency limit reached", "type": "service_unavailable"}},
@@ -1275,6 +1910,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             self.server._conn_sem.release()
 
     def _handle_proxy_inner(self, method: str) -> None:
+        t0 = time.monotonic()
         path_only = self.path.split("?", 1)[0]
         auth_header = self.headers.get("Authorization")
 
@@ -1287,14 +1923,16 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_request_body() if method in ("POST", "PUT", "PATCH") else b""
         except _RequestTooLargeError as e:
+            self.server.stats.inc("rejected_413_total", 1)
             self._send_json(413, {"error": {"message": str(e), "type": "request_too_large"}})
             return
 
         extra_resp_headers: dict[str, str] = {}
 
-        # Parse JSON body once for both model routing and chat windowing
+        # Parse JSON body once for model routing, prefix-sticky key, and chat windowing
         parsed_body: dict[str, Any] | None = None
         req_model: str | None = None
+        sticky_key: str | None = self.headers.get("X-Sapwood-Session-Id") or None
         if body:
             try:
                 decoded = json.loads(body.decode("utf-8"))
@@ -1302,12 +1940,18 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                     parsed_body = decoded
                     if decoded.get("model"):
                         req_model = str(decoded["model"])
+                    if not sticky_key and isinstance(decoded.get("messages"), list) and decoded["messages"]:
+                        pinned, units = split_pinned_and_units(decoded["messages"])
+                        sticky_key = _conversation_fingerprint(req_model or "", pinned, units)
             except Exception:
                 pass
-        upstream = self.server.resolve_upstream(req_model)
+        candidates = self.server.resolve_upstreams(req_model, sticky_key=sticky_key)
+        upstream = candidates[0]
 
         # Intercept /v1/chat/completions to apply hysteresis sliding window + BM25 RAG
-        if method == "POST" and path_only == "/v1/chat/completions" and parsed_body is not None:
+        is_chat = method == "POST" and path_only == "/v1/chat/completions" and parsed_body is not None
+        if is_chat:
+            self.server.stats.inc("chat_requests_total", 1)
             session_id = self.headers.get("X-Sapwood-Session-Id") or None
             body, extra_resp_headers = self._maybe_window_chat_request(
                 body,
@@ -1317,7 +1961,7 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 session_id=session_id,
             )
 
-        # Forward to upstream vLLM
+        # Forward to upstream vLLM with automatic replica failover on connection errors
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             kl = k.lower()
@@ -1328,16 +1972,78 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
             fwd_headers["Content-Length"] = str(len(body))
 
         conn = None
-        try:
-            conn = upstream.open_connection()
-            conn.request(
-                method,
-                upstream._full_path(self.path),
-                body=body if body else None,
-                headers=fwd_headers,
-            )
-            resp = conn.getresponse()
+        resp = None
+        chosen_upstream = upstream
+        last_exc: Exception | None = None
+        for idx, cand in enumerate(candidates):
+            try:
+                conn = cand.open_connection()
+                conn.request(
+                    method,
+                    cand._full_path(self.path),
+                    body=body if body else None,
+                    headers=fwd_headers,
+                )
+                resp = conn.getresponse()
+                chosen_upstream = cand
+                if resp.status >= 502 and idx + 1 < len(candidates):
+                    # Try next replica on 502/503/504
+                    cand.mark_failure(f"HTTP {resp.status}")
+                    try:
+                        resp.read()
+                    except Exception:
+                        pass
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                    resp = None
+                    self.server.stats.inc("failovers_total", 1)
+                    continue
+                cand.mark_success()
+                break
+            except Exception as e:
+                last_exc = e
+                cand.mark_failure(str(e))
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                if idx + 1 < len(candidates):
+                    self.server.stats.inc("failovers_total", 1)
+                    log.warning(
+                        "upstream %s failed (%s); failing over to %s",
+                        cand.upstream_url, e, candidates[idx + 1].upstream_url,
+                    )
+                    continue
 
+        if resp is None or conn is None:
+            self.server.stats.inc("upstream_errors_total", 1)
+            log.warning("upstream request %s %s failed: %s", method, self.path, last_exc)
+            if is_chat:
+                self.server.stats.record_chat({
+                    "ts": time.strftime("%H:%M:%S", time.gmtime()),
+                    "model": req_model or "",
+                    "upstream": chosen_upstream.upstream_url,
+                    "status": 502,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "input_tokens": int(extra_resp_headers.get("X-Sapwood-Input-Tokens", "0") or 0),
+                    "context_limit": int(extra_resp_headers.get("X-Sapwood-Context-Limit", "0") or 0),
+                    "window_applied": extra_resp_headers.get("X-Sapwood-Window-Applied") == "true",
+                    "dropped_units": int(extra_resp_headers.get("X-Sapwood-Messages-Dropped", "0") or 0),
+                    "retrieved_units": int(extra_resp_headers.get("X-Sapwood-Retrieved-Turns", "0") or 0),
+                    "truncated_messages": int(extra_resp_headers.get("X-Sapwood-Messages-Truncated", "0") or 0),
+                })
+            try:
+                self._send_json(502, {"error": {"message": f"upstream vLLM error: {last_exc}", "type": "bad_gateway"}})
+            except Exception:
+                pass
+            return
+
+        try:
             content_type = resp.getheader("Content-Type") or ""
             content_length = resp.getheader("Content-Length")
             no_body = method == "HEAD" or resp.status in (204, 304)
@@ -1379,11 +2085,36 @@ class _ProxyRequestHandler(BaseHTTPRequestHandler):
                 if data:
                     self.wfile.write(data)
                     self.wfile.flush()
+
+            if is_chat:
+                win_applied = extra_resp_headers.get("X-Sapwood-Window-Applied") == "true"
+                dropped = int(extra_resp_headers.get("X-Sapwood-Messages-Dropped", "0") or 0)
+                retrieved = int(extra_resp_headers.get("X-Sapwood-Retrieved-Turns", "0") or 0)
+                truncated = int(extra_resp_headers.get("X-Sapwood-Messages-Truncated", "0") or 0)
+                if win_applied:
+                    self.server.stats.inc("windowed_requests_total", 1)
+                self.server.stats.inc("dropped_units_total", dropped)
+                self.server.stats.inc("retrieved_turns_total", retrieved)
+                self.server.stats.inc("truncated_messages_total", truncated)
+                self.server.stats.record_chat({
+                    "ts": time.strftime("%H:%M:%S", time.gmtime()),
+                    "model": req_model or "",
+                    "upstream": chosen_upstream.upstream_url,
+                    "status": resp.status,
+                    "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "input_tokens": int(extra_resp_headers.get("X-Sapwood-Input-Tokens", "0") or 0),
+                    "context_limit": int(extra_resp_headers.get("X-Sapwood-Context-Limit", "0") or 0),
+                    "window_applied": win_applied,
+                    "dropped_units": dropped,
+                    "retrieved_units": retrieved,
+                    "truncated_messages": truncated,
+                })
         except (BrokenPipeError, ConnectionResetError):
             # Client disconnected mid-stream
             pass
         except Exception as e:
-            log.warning("upstream request %s %s failed: %s", method, self.path, e)
+            self.server.stats.inc("upstream_errors_total", 1)
+            log.warning("upstream response %s %s failed: %s", method, self.path, e)
             try:
                 self._send_json(502, {"error": {"message": f"upstream vLLM error: {e}", "type": "bad_gateway"}})
             except Exception:
@@ -1627,6 +2358,47 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional Bearer API key for upstream vLLM /v1/models and /tokenize calls",
     )
     p.add_argument(
+        "--state-file",
+        default=os.environ.get("SAPWOOD_PROXY_STATE_FILE") or None,
+        help="Optional JSON file to persist UI-managed upstream endpoints across restarts",
+    )
+    p.add_argument(
+        "--admin-token",
+        default=os.environ.get("SAPWOOD_PROXY_ADMIN_TOKEN") or None,
+        help="Optional bearer token protecting /admin/api/* mutations & KV maintenance",
+    )
+    p.add_argument(
+        "--admin-token-file",
+        default=os.environ.get("SAPWOOD_PROXY_ADMIN_TOKEN_FILE") or None,
+        help="Optional path to file containing admin bearer token",
+    )
+    p.add_argument(
+        "--kv-server",
+        default=os.environ.get("SAPWOOD_PROXY_KV_SERVER") or None,
+        help="Optional sapwood-kv-server address (host:port) for dashboard status, /metrics, GC & evict",
+    )
+    p.add_argument(
+        "--kv-auth-token",
+        default=os.environ.get("SAPWOOD_AUTH_TOKEN") or None,
+        help="Optional auth token for --kv-server (defaults to SAPWOOD_AUTH_TOKEN)",
+    )
+    p.add_argument(
+        "--kv-auth-token-file",
+        default=os.environ.get("SAPWOOD_AUTH_TOKEN_FILE") or None,
+        help="Optional auth token file for --kv-server (defaults to SAPWOOD_AUTH_TOKEN_FILE)",
+    )
+    p.add_argument(
+        "--kv-tls",
+        action="store_true",
+        default=_env_bool("SAPWOOD_TLS", False),
+        help="Enable TLS when connecting to --kv-server",
+    )
+    p.add_argument(
+        "--kv-tls-cafile",
+        default=os.environ.get("SAPWOOD_TLS_CAFILE") or None,
+        help="Optional CA bundle for --kv-server TLS",
+    )
+    p.add_argument(
         "--log-level",
         default=os.environ.get("SAPWOOD_PROXY_LOG_LEVEL", "INFO"),
     )
@@ -1644,6 +2416,9 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+
+    admin_token = resolve_auth_token(args.admin_token, args.admin_token_file)
+    kv_auth_token = resolve_auth_token(args.kv_auth_token, args.kv_auth_token_file)
 
     cfg = ProxyConfig(
         host=args.host,
@@ -1663,6 +2438,12 @@ def main(argv: list[str] | None = None) -> int:
         max_request_body_bytes=args.max_request_body_bytes,
         max_connections=args.max_connections,
         upstream_api_key=args.upstream_api_key,
+        state_file=args.state_file,
+        admin_token=admin_token,
+        kv_server=args.kv_server,
+        kv_server_auth_token=kv_auth_token,
+        kv_server_tls=args.kv_tls,
+        kv_server_tls_cafile=args.kv_tls_cafile,
     )
     server = SapwoodProxyServer(cfg)
 

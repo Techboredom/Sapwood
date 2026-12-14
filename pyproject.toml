@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sapwood-kv"
-version = "1.1.0"
+version = "1.2.0"
 description = "Network-based disk KV cache for vLLM: session resume without recomputing context"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,7 @@ dependencies = []
 [project.scripts]
 sapwood-kv-server = "sapwood.server:main"
 sapwood-proxy = "sapwood.proxy:main"
+sapwood-ctl = "sapwood.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

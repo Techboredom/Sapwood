@@ -108,6 +108,57 @@ class CacheService:
         self.max_cache_bytes = max_cache_bytes
         self.block_ttl_seconds = block_ttl_seconds
         self._last_ttl_sweep = time.monotonic()
+        self._started_at = time.monotonic()
+        self._stats_lock = threading.Lock()
+        self._stats: dict[str, int] = {
+            "stores_total": 0,
+            "loads_hit": 0,
+            "loads_miss": 0,
+            "loads_corrupted": 0,
+            "exists_hit": 0,
+            "exists_miss": 0,
+            "evictions_total": 0,
+            "gc_runs_total": 0,
+        }
+        self._active_connections_fn = None
+
+    def _inc_stat(self, key: str, delta: int = 1) -> None:
+        if delta == 0:
+            return
+        with self._stats_lock:
+            self._stats[key] = self._stats.get(key, 0) + delta
+
+    def stats(self) -> dict:
+        """Return a JSON-serializable snapshot of cache server health & counters."""
+        with self._stats_lock:
+            counters = dict(self._stats)
+        blocks = self.store.list_blocks()
+        total_blocks = len(blocks)
+        total_bytes = getattr(self.store, "total_bytes", None)
+        if total_bytes is None:
+            total_bytes = sum(int(e.get("size_bytes", 0)) for e in blocks)
+        try:
+            session_count = len(self.sessions.list())
+        except Exception:
+            session_count = 0
+        active_conns = 0
+        if callable(self._active_connections_fn):
+            try:
+                active_conns = int(self._active_connections_fn())
+            except Exception:
+                active_conns = 0
+        backend_name = "disk" if isinstance(self.store, BlockStore) else type(self.store).__name__.lower()
+        return {
+            "backend": backend_name,
+            "uptime_seconds": round(time.monotonic() - self._started_at, 2),
+            "total_blocks": total_blocks,
+            "total_bytes": int(total_bytes),
+            "max_cache_bytes": self.max_cache_bytes,
+            "block_ttl_seconds": self.block_ttl_seconds,
+            "session_count": session_count,
+            "active_connections": active_conns,
+            **counters,
+        }
 
     def _maybe_evict(
         self,
@@ -139,11 +190,12 @@ class CacheService:
         protected = set(protected_ids or ())
         if just_stored:
             protected.add(just_stored)
-        self.store.evict(
+        ev_stats = self.store.evict(
             max_bytes=self.max_cache_bytes if quota_exceeded else None,
             max_age_seconds=self.block_ttl_seconds if ttl_due else None,
             protected_ids=protected or None,
         )
+        self._inc_stat("evictions_total", int(ev_stats.get("deleted_blocks", 0)))
 
     # -- blocks ------------------------------------------------------------
     def store_block(self, h: dict, payload: bytes) -> tuple[dict, bytes]:
@@ -197,6 +249,7 @@ class CacheService:
                 self.sessions.append_block(session_id, d)
             except SessionNotFoundError:
                 pass  # block stored even if the session is unknown/missing
+        self._inc_stat("stores_total", 1)
         self._maybe_evict(just_stored=block_id)
         return {"type": "stored", "status": "ok", "block_id": block_id, **meta}, b""
 
@@ -291,6 +344,7 @@ class CacheService:
                 "crc32": meta["crc32"],
             })
         if stored_ids:
+            self._inc_stat("stores_total", len(stored_ids))
             self._maybe_evict(protected_ids=stored_ids)
         return {"type": "stored_blocks", "results": results}, b""
 
@@ -314,9 +368,11 @@ class CacheService:
                 resp["tokens"] = meta["tokens"]
             if "crc32" in meta:
                 resp["crc32"] = meta["crc32"]
+            self._inc_stat("loads_hit", 1)
             return resp, payload
         except BlockCorruptedError as e:
             log.error("corrupted block on load (%s): %s", block_id, e)
+            self._inc_stat("loads_corrupted", 1)
             return {
                 "type": "loaded",
                 "found": False,
@@ -324,6 +380,7 @@ class CacheService:
                 "block_id": block_id,
             }, b""
         except BlockNotFoundError:
+            self._inc_stat("loads_miss", 1)
             return {"type": "loaded", "found": False, "block_id": block_id}, b""
 
     def load_blocks(self, h: dict) -> tuple[dict, bytes]:
@@ -356,6 +413,7 @@ class CacheService:
                 meta, payload = self.store.load(safe_id, model_id)
             except BlockCorruptedError as e:
                 log.error("corrupted block in batch load (%s): %s", bid, e)
+                self._inc_stat("loads_corrupted", 1)
                 err_entry = {"block_id": bid, "found": False, "corrupted": True}
                 err_bytes = _entry_bytes(err_entry)
                 if header_bytes + err_bytes > MAX_HEADER_BYTES:
@@ -365,6 +423,7 @@ class CacheService:
                 header_bytes += err_bytes
                 continue
             except BlockNotFoundError:
+                self._inc_stat("loads_miss", 1)
                 miss_entry = {"block_id": bid, "found": False}
                 miss_bytes = _entry_bytes(miss_entry)
                 if header_bytes + miss_bytes > MAX_HEADER_BYTES:
@@ -408,6 +467,7 @@ class CacheService:
             header_bytes += entry_bytes
             payload_chunks.append(payload)
             offset += len(payload)
+            self._inc_stat("loads_hit", 1)
 
         resp: dict = {"type": "loaded_blocks", "blocks": entries}
         if truncated:
@@ -422,6 +482,7 @@ class CacheService:
             found = self.store.exists(safe_id, model_id)
         except BlockNotFoundError:
             found = False
+        self._inc_stat("exists_hit" if found else "exists_miss", 1)
         return {"type": "exists_resp", "block_id": block_id, "found": found}, b""
 
     def exists_blocks(self, h: dict) -> tuple[dict, bytes]:
@@ -430,14 +491,24 @@ class CacheService:
             return {"type": "error", "message": "block_ids must be a list"}, b""
         model_id = h.get("model_id")
         found: dict[str, bool] = {}
+        hits = 0
+        misses = 0
         for bid in raw_ids:
             if not isinstance(bid, str):
                 continue
             try:
                 safe_id = validate_block_id(bid)
-                found[bid] = bool(self.store.exists(safe_id, model_id))
+                ok = bool(self.store.exists(safe_id, model_id))
+                found[bid] = ok
             except BlockNotFoundError:
+                ok = False
                 found[bid] = False
+            if ok:
+                hits += 1
+            else:
+                misses += 1
+        self._inc_stat("exists_hit", hits)
+        self._inc_stat("exists_miss", misses)
         return {"type": "exists_blocks_resp", "found": found}, b""
 
     def delete_block(self, h: dict) -> tuple[dict, bytes]:
@@ -500,6 +571,7 @@ class CacheService:
     # -- maintenance / GC / eviction ---------------------------------------
     def gc_orphans(self) -> tuple[dict, bytes]:
         stats = gc_orphans(self.store, self.sessions)
+        self._inc_stat("gc_runs_total", 1)
         return {"type": "gc_orphans_resp", **stats}, b""
 
     def evict(self, h: dict) -> tuple[dict, bytes]:
@@ -518,6 +590,7 @@ class CacheService:
             max_age_seconds=float(max_age) if max_age is not None else None,
             protected_ids=set(protected) if protected else None,
         )
+        self._inc_stat("evictions_total", int(stats.get("deleted_blocks", 0)))
         return {"type": "evict_resp", **stats}, b""
 
     # -- entry point -------------------------------------------------------
@@ -526,6 +599,8 @@ class CacheService:
         try:
             if msg_type == "ping":
                 return {"type": "pong"}, b""
+            if msg_type == "stats":
+                return {"type": "stats_resp", **self.stats()}, b""
             if msg_type == "store_block":
                 return self.store_block(header, payload)
             if msg_type == "store_blocks":
@@ -598,6 +673,7 @@ class CacheServer:
         self._active_conns: set[socket.socket] = set()
         self._connections = 0
         self._conns_lock = threading.Lock()
+        service._active_connections_fn = lambda: self._connections
 
     @property
     def address(self) -> tuple[str, int]:
