@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import hmac
@@ -239,6 +240,79 @@ def extract_message_text(msg: dict[str, Any]) -> str:
                 args = fn.get("arguments", "")
                 parts.append(f"{name}({args})")
     return "\n".join(parts)
+
+
+def _sanitize_messages_for_tokenize(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Return a tool-flattened copy of *messages* for vLLM ``/tokenize`` fallback.
+
+    vLLM's ``--tokenizer-mode=mistral`` ``/tokenize`` endpoint can reject
+    ``assistant.tool_calls`` with HTTP 400 (Pydantic ``ValidatorIterator`` bug
+    when ``maybe_serialize_tool_calls`` is not applied on ``/tokenize``).
+    Flattening ``tool_calls`` into assistant text and ``role="tool"`` results
+    into user text lets ``/tokenize`` still produce an accurate tokenizer count
+    instead of falling back to the rough character heuristic.
+
+    Returns ``None`` if *messages* contain no tool calls or tool results.
+    """
+    has_tools = any(
+        (m.get("role") == "assistant" and m.get("tool_calls"))
+        or m.get("role") in ("tool", "tool_results")
+        for m in messages
+    )
+    if not has_tools:
+        return None
+
+    sanitized: list[dict[str, Any]] = []
+    for m in messages:
+        role = str(m.get("role") or "")
+        if role == "assistant" and m.get("tool_calls"):
+            tc_lines: list[str] = []
+            for tc in m.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    name = fn.get("name", "")
+                    args = fn.get("arguments", "")
+                    tc_lines.append(f"{name}({args})")
+            tc_text = "\n".join(tc_lines)
+            base_text = ""
+            content = m.get("content")
+            if isinstance(content, str):
+                base_text = content
+            elif isinstance(content, list):
+                base_text = "\n".join(
+                    item["text"]
+                    for item in content
+                    if isinstance(item, dict) and isinstance(item.get("text"), str)
+                )
+            combined = f"{base_text}\n{tc_text}".strip() if base_text else tc_text
+            entry: dict[str, Any] = {"role": "assistant", "content": combined}
+        elif role in ("tool", "tool_results"):
+            entry = {"role": "user", "content": extract_message_text(m)}
+        else:
+            entry = dict(m)
+            entry.pop("tool_calls", None)
+            entry.pop("tool_call_id", None)
+
+        # Merge consecutive same-role non-system text messages so strict
+        # alternating chat templates accept the flattened transcript.
+        if (
+            sanitized
+            and entry.get("role") in ("user", "assistant")
+            and sanitized[-1].get("role") == entry.get("role")
+            and isinstance(sanitized[-1].get("content"), str)
+            and isinstance(entry.get("content"), str)
+        ):
+            prev = sanitized[-1]["content"]
+            cur = entry["content"]
+            sanitized[-1] = {
+                "role": entry["role"],
+                "content": f"{prev}\n{cur}".strip() if prev and cur else (prev or cur),
+            }
+        else:
+            sanitized.append(entry)
+    return sanitized
 
 
 def estimate_message_tokens(msg: dict[str, Any]) -> int:
@@ -1106,11 +1180,18 @@ class UpstreamClient:
         with self._model_lock:
             return model in self._model_limits
 
-    def fetch_models(self, *, auth_header: str | None = None) -> list[dict[str, Any]] | None:
+    def fetch_models(
+        self,
+        *,
+        auth_header: str | None = None,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]] | None:
         """Fetch ``GET /v1/models`` from this upstream and refresh its limit cache."""
         conn = None
         try:
-            conn = self.open_connection(timeout=self.config.tokenize_timeout)
+            conn = self.open_connection(
+                timeout=timeout if timeout is not None else self.config.tokenize_timeout
+            )
             conn.request(
                 "GET",
                 self._full_path("/v1/models"),
@@ -1208,18 +1289,12 @@ class UpstreamClient:
                     pass
         return int(self.config.fallback_context_tokens)
 
-    def tokenize_messages(
+    def _post_tokenize(
         self,
-        model: str,
-        messages: list[dict[str, Any]],
-        tools: Any = None,
+        payload: dict[str, Any],
         *,
         auth_header: str | None = None,
-    ) -> int | None:
-        """Query vLLM's ``POST /tokenize`` endpoint for an exact token count."""
-        payload: dict[str, Any] = {"model": model, "messages": messages}
-        if tools:
-            payload["tools"] = tools
+    ) -> tuple[int, int | None]:
         raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -1238,24 +1313,71 @@ class UpstreamClient:
             resp = conn.getresponse()
             body = resp.read()
             if resp.status != 200:
-                return None
+                return resp.status, None
             data = json.loads(body.decode("utf-8"))
             count = data.get("count")
             if isinstance(count, int) and count > 0:
-                return count
+                return 200, count
             tokens = data.get("tokens")
             if isinstance(tokens, list):
-                return len(tokens)
-            return None
+                return 200, len(tokens)
+            return 200, None
         except Exception as e:
             log.debug("upstream /tokenize unavailable, using local estimate: %s", e)
-            return None
+            return 0, None
         finally:
             if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
+
+    def tokenize_messages(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        *,
+        auth_header: str | None = None,
+    ) -> int | None:
+        """Query vLLM's ``POST /tokenize`` endpoint for an exact token count.
+
+        Falls back to a tool-flattened message transcript if vLLM returns HTTP
+        400 (e.g. Mistral ``--tokenizer-mode=mistral`` rejecting Pydantic
+        ``tool_calls`` on ``/tokenize``).
+        """
+        payload: dict[str, Any] = {"model": model, "messages": messages}
+        if tools:
+            payload["tools"] = tools
+        status, count = self._post_tokenize(payload, auth_header=auth_header)
+        if count is not None:
+            return count
+        if status != 400:
+            return None
+
+        sanitized = _sanitize_messages_for_tokenize(messages)
+        if sanitized is not None:
+            retry_payload: dict[str, Any] = {"model": model, "messages": sanitized}
+            if tools:
+                retry_payload["tools"] = tools
+            status2, count2 = self._post_tokenize(retry_payload, auth_header=auth_header)
+            if count2 is not None:
+                return count2
+            if status2 == 400 and tools:
+                _, count3 = self._post_tokenize(
+                    {"model": model, "messages": sanitized},
+                    auth_header=auth_header,
+                )
+                if count3 is not None:
+                    return count3 + estimate_tools_tokens(tools)
+        elif tools:
+            _, count2 = self._post_tokenize(
+                {"model": model, "messages": messages},
+                auth_header=auth_header,
+            )
+            if count2 is not None:
+                return count2 + estimate_tools_tokens(tools)
+        return None
 
 
 class ProxyStats:
@@ -1650,14 +1772,25 @@ class SapwoodProxyServer(ThreadingHTTPServer):
         return "\n".join(lines) + "\n"
 
     def aggregate_models(self, *, auth_header: str | None = None) -> tuple[int, dict[str, Any]]:
-        """Aggregate ``GET /v1/models`` across all configured upstreams."""
+        """Aggregate ``GET /v1/models`` across all configured upstreams concurrently."""
         combined: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         succeeded = 0
         with self._routes_lock:
             clients = list(self.all_upstreams)
-        for client in clients:
-            items = client.fetch_models(auth_header=auth_header)
+        if not clients:
+            results: list[list[dict[str, Any]] | None] = []
+        elif len(clients) == 1:
+            results = [clients[0].fetch_models(auth_header=auth_header)]
+        else:
+            agg_timeout = min(2.5, self.config.tokenize_timeout)
+            with ThreadPoolExecutor(max_workers=min(8, len(clients))) as pool:
+                futs = [
+                    pool.submit(c.fetch_models, auth_header=auth_header, timeout=agg_timeout)
+                    for c in clients
+                ]
+                results = [f.result() for f in futs]
+        for items in results:
             if items is None:
                 continue
             succeeded += 1

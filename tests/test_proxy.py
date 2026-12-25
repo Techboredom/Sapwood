@@ -1018,3 +1018,142 @@ def test_multi_upstream_routing_and_models_aggregation():
         up_qwen.shutdown()
         up_qwen.server_close()
 
+
+def test_tokenize_mistral_tool_calls_400_fallback():
+    """When upstream /tokenize rejects tool_calls with HTTP 400 (vLLM Mistral
+    ValidatorIterator bug), UpstreamClient retries with flattened messages."""
+    from sapwood.proxy import (
+        UpstreamClient,
+        _sanitize_messages_for_tokenize,
+        estimate_tools_tokens,
+    )
+
+    plain = [{"role": "user", "content": "hello"}]
+    assert _sanitize_messages_for_tokenize(plain) is None
+
+    messages = [
+        {"role": "system", "content": "You are NemoChonk."},
+        {"role": "user", "content": "Check status."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_123456789",
+                    "type": "function",
+                    "function": {"name": "status", "arguments": '{"host":"a"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_123456789", "content": "all green"},
+        {"role": "user", "content": "Great, summarize."},
+    ]
+    sanitized = _sanitize_messages_for_tokenize(messages)
+    assert sanitized is not None
+    assert all("tool_calls" not in m and m["role"] != "tool" for m in sanitized)
+    # Consecutive user messages (tool->user + user) are merged cleanly
+    assert [m["role"] for m in sanitized] == ["system", "user", "assistant", "user"]
+    assert 'status({"host":"a"})' in sanitized[2]["content"]
+    assert "all green" in sanitized[3]["content"]
+    assert "Great, summarize." in sanitized[3]["content"]
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _MistralTokenizeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_payloads.append(body)
+            has_tc = any(m.get("tool_calls") for m in body.get("messages", []))
+            if has_tc:
+                err = json.dumps({
+                    "error": {
+                        "message": "tool_calls must be a list, got <class 'pydantic_core._pydantic_core.ValidatorIterator'>",
+                        "type": "BadRequestError",
+                        "code": 400,
+                    }
+                }).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
+            if body.get("tools"):
+                # Simulate endpoint also rejecting tools on retry -> forces 3rd retry without tools
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            out = json.dumps({"count": 42}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", _free_port()), _MistralTokenizeHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg = ProxyConfig(upstream_url=f"http://127.0.0.1:{srv.server_address[1]}")
+        client = UpstreamClient(cfg)
+
+        # Case 1: no tools -> succeeds on 2nd attempt (flattened messages)
+        count1 = client.tokenize_messages("nemochonk-nano-95b-a7b", messages)
+        assert count1 == 42
+        assert len(seen_payloads) == 2
+
+        # Case 2: with tools rejected too -> 3rd attempt without tools + local tools estimate
+        seen_payloads.clear()
+        tools = [{"type": "function", "function": {"name": "status", "parameters": {}}}]
+        count2 = client.tokenize_messages("nemochonk-nano-95b-a7b", messages, tools=tools)
+        assert count2 == 42 + estimate_tools_tokens(tools)
+        assert len(seen_payloads) == 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_aggregate_models_concurrent_tolerates_unreachable_upstreams():
+    """Concurrent /v1/models aggregation returns healthy models quickly even
+    when other configured upstreams are down or slow."""
+    up_nemo = _MockVLLMServer(model_id="nemochonk-nano-95b-a7b", max_model_len=131072)
+    t_nemo = threading.Thread(target=up_nemo.serve_forever, daemon=True)
+    t_nemo.start()
+    dead_port_1 = _free_port()
+    dead_port_2 = _free_port()
+
+    cfg = ProxyConfig(
+        host="127.0.0.1",
+        port=_free_port(),
+        upstream_url=f"http://127.0.0.1:{dead_port_1}",
+        model_upstreams={
+            "inkling-2-mini": f"http://127.0.0.1:{dead_port_1}",
+            "qwen4-35b-a3b": f"http://127.0.0.1:{dead_port_2}",
+            "nemochonk-nano-95b-a7b": f"http://127.0.0.1:{up_nemo.port}",
+        },
+        tokenize_timeout=1.5,
+    )
+    proxy = SapwoodProxyServer(cfg)
+    pt = threading.Thread(target=proxy.serve_forever, daemon=True)
+    pt.start()
+    try:
+        t0 = time.monotonic()
+        st, _, raw = _http_req(proxy.port, "GET", "/v1/models")
+        elapsed = time.monotonic() - t0
+        assert st == 200
+        data = json.loads(raw.decode("utf-8"))
+        assert [m["id"] for m in data["data"]] == ["nemochonk-nano-95b-a7b"]
+        assert data["data"][0]["max_model_len"] == 131072
+        assert elapsed < 2.0
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        up_nemo.shutdown()
+        up_nemo.server_close()
+
+
